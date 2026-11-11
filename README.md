@@ -36,7 +36,7 @@ after an upgrade.
 
 ```go
 cluster := gocql.NewCluster("10.0.0.1", "10.0.0.2", "10.0.0.3")
-cluster.PoolConfig.HostSelectionPolicy = gocql.TokenAwareHostPolicy(gocql.RoundRobinHostPolicy())
+cluster.PoolConfig.HostSelectionPolicy = gocql.TokenAwareHostPolicy(gocql.RoundRobinHostPolicy(), gocql.ShuffleReplicas())
 if err := shardaware.Configure(cluster); err != nil {
 	return err
 }
@@ -64,7 +64,7 @@ session, err := cluster.CreateSession()
 
 | Field | Type | Default | Effect |
 |---|---|---|---|
-| `PoolConfig.HostSelectionPolicy` | `gocql.HostSelectionPolicy` | `RoundRobinHostPolicy()` | Must be a `TokenAwareHostPolicy` for queries to be routed to shards. |
+| `PoolConfig.HostSelectionPolicy` | `gocql.HostSelectionPolicy` | `RoundRobinHostPolicy()` | Must be a `TokenAwareHostPolicy` for queries to be routed to shards. Every replica it picks is routed to its shard, so `ShuffleReplicas()` (which the driver recommends) costs nothing here. |
 | `NumConns` | `int` | `2` | Connections per node. Each shard gets `ceil(NumConns/shards)`, so the default gives one connection per shard. |
 | `Dialer` | `gocql.Dialer` | `nil` | If set, must be a `*net.Dialer` (otherwise `ErrDialerNotNet`). Its timeout and keep-alive are used. |
 | `ConnectTimeout` | `time.Duration` | `11s` | Dial timeout when `Dialer` is not set, and the limit of every TLS handshake. |

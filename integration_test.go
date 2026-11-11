@@ -44,9 +44,10 @@ const integrationKeyspace = "gocql_shardaware"
 func newIntegrationCluster(t *testing.T, shardAware bool) *gocql.ClusterConfig {
 	t.Helper()
 	cluster := gocql.NewCluster(strings.Split(*flagHosts, ",")...)
-	cluster.PoolConfig.HostSelectionPolicy = gocql.TokenAwareHostPolicy(gocql.RoundRobinHostPolicy())
+	cluster.PoolConfig.HostSelectionPolicy = gocql.TokenAwareHostPolicy(gocql.RoundRobinHostPolicy(), gocql.ShuffleReplicas())
 	cluster.Timeout = 10 * time.Second
 	cluster.ConnectTimeout = 10 * time.Second
+	cluster.Logger = gocql.NewLogger(gocql.LogLevelWarn)
 	if *flagNAT {
 		// The node reports its address inside the NAT; reach it through the
 		// contact point instead.
@@ -142,11 +143,19 @@ func (t *traceIDs) Trace(id []byte) {
 func coordinatorShard(t *testing.T, session *gocql.Session, traceID []byte) (int, bool) {
 	t.Helper()
 	var thread string
-	err := session.Query(`SELECT thread FROM system_traces.events WHERE session_id = ? LIMIT 1`, traceID).Scan(&thread)
+	// system_traces is replicated twice, so on a single node only ONE succeeds.
+	err := session.Query(`SELECT thread FROM system_traces.events WHERE session_id = ? LIMIT 1`, traceID).
+		Consistency(gocql.One).Scan(&thread)
 	if err != nil {
 		return 0, false
 	}
-	shard, err := strconv.Atoi(strings.TrimPrefix(thread, "shard "))
+	// thread is "shard N" or "shard N/<scheduling group>", e.g. "shard 3/sl:default".
+	rest, ok := strings.CutPrefix(thread, "shard ")
+	if !ok {
+		return 0, false
+	}
+	digits, _, _ := strings.Cut(rest, "/")
+	shard, err := strconv.Atoi(digits)
 	return shard, err == nil
 }
 
