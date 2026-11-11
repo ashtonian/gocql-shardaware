@@ -1,0 +1,5 @@
+gocql-shardaware
+
+This product includes test data from the ScyllaDB GoCQL Driver
+(https://github.com/scylladb/gocql), licensed under the Apache License,
+Version 2.0: the token-to-shard vectors in tokens_test.go.
