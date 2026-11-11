@@ -73,7 +73,8 @@ session, err := cluster.CreateSession()
 | `SslOpts` | `*gocql.SslOptions` | `nil` | Ignored by the driver once a `HostDialer` is set. If set, pass the TLS configuration with `WithTLSConfig` (otherwise `ErrTLSConfigRequired`). |
 | `Logger` | `gocql.StructuredLogger` | driver default | Receives the dialer's warnings. |
 | `AddressTranslator` | `gocql.AddressTranslator` | `nil` | Applied to the shard-aware ports too: the dialer asks the driver (`HostInfo.ConnectAddressForPort`) where to reach them, so a translator that maps each node to its own ports must map the shard-aware ports as well. |
-| `ReconnectInterval` | `time.Duration` | `60s` | How long the pool waits before trying again to fill shards that new connections never landed on. |
+| `ReconnectInterval` | `time.Duration` | `60s` | How often the driver reconnects nodes it marked down, such as a restarting node, and how long the pool waits before trying again to fill shards that new connections never landed on. |
+| `ConvictionPolicy` | `gocql.ConvictionPolicy` | `&SimpleConvictionPolicy{}` | Decides how a restarted node is recovered (see Operations). By default the node is marked down and gets a new pool with its current shards. A policy that keeps the node up keeps its pool, which rebuilds its layout if the node's shard count changed. |
 
 Dialer options (`NewDialer(opts...)`, or as extra `Configure` arguments):
 
@@ -112,7 +113,7 @@ assigns each new connection to its least connected shard.
 | `github.com/apache/cassandra-gocql-driver/v2` | unreleased (local fork through a `replace` directive in `go.mod`; `GOWORK=off` builds) | Driver, `ConnSelectionPolicy`, `TargetedHostDialer` and `HostInfo.ConnectAddressForPort` APIs |
 | `github.com/stretchr/testify` | v1.12.1 | Tests |
 | ScyllaDB | 2026.3.5 tested | Server. Any version that reports the sharding SUPPORTED options and the shard-aware port. |
-| Docker | — | Integration tests only |
+| Docker | — | Integration tests only. The network run uses the `docker:29.9.3-cli` image. |
 
 ## API
 
@@ -132,8 +133,8 @@ make lint                       # go vet (unit and integration tags) + gofmt
 make test-race                  # unit tests, including 10,000 token-to-shard vectors
 
 make scylla-start               # one ScyllaDB node, --smp 4, on Docker network gocql-shardaware
-make test-integration-network   # tests from a container on that network: shard targeting, routing, cross-shard ops
-make test-integration-nat       # tests from this host through Docker port forwarding: NAT fallback
+make test-integration-network   # tests from a container on that network: targeting, routing, cross-shard ops, restarts
+make test-integration-nat       # tests from this host through Docker port forwarding: NAT fallback, routing, restarts
 make scylla-stop
 ```
 
@@ -142,9 +143,44 @@ port forwarding rewrites source ports, so from the host every targeted
 connection lands on a random shard. The `nat` run checks that the driver
 detects this and keeps working.
 
-Integration test flags: `-scylla.hosts` (contact points), `-scylla.shards`
-(the node's `--smp`), `-scylla.metrics` (Prometheus URL for the cross-shard
-test), `-scylla.nat`.
+| Test | Checks |
+|---|---|
+| `TestIntegrationQueriesRunOnTheirShard` | Once the session has a connection to every shard, every traced write is coordinated on the shard that owns its key. |
+| `TestIntegrationTargetingWithNAT` | Through NAT, queries succeed while the pool falls back from targeting. |
+| `TestIntegrationCrossShardOps` | The node's cross-shard operations for 2000 writes, without and with shard awareness. |
+| `TestIntegrationTargetsEveryShardOnce` | Ten sessions opened in parallel, competing for source ports, each target every shard but the first connection's exactly once. |
+| `TestIntegrationRestart` | After ScyllaDB restarts, sessions reconnect to every shard, target each once and route every write to its shard. One session recovers with a new pool (the default), one by refilling its existing pool. |
+| `TestIntegrationReshard` | After ScyllaDB restarts with `-scylla.reshard` shards, both kinds of session connect to and route by the new shards. The node is restored afterwards. |
+
+Every routing check traces writes and reads the coordinating shard from
+`system_traces.events`. The node coordinates a write on the shard of the
+connection it arrived on, so a write coordinated on its key's shard proves the
+session holds a connection to that shard.
+
+The restart tests restart ScyllaDB inside its container
+(`docker exec <container> supervisorctl stop|start scylla`), so the node keeps
+its address, data and host ID. To change the shard count they rewrite `--smp`
+in `/etc/scylla.d/docker.conf`, which the image's entrypoint writes from the
+container's command on every container start.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-scylla.hosts` | `127.0.0.1` | Comma-separated contact points. Tests that count a node's shards skip with more than one. |
+| `-scylla.shards` | `4` | The node's `--smp`. |
+| `-scylla.metrics` | empty | Prometheus URL for `TestIntegrationCrossShardOps`, skipped when empty. |
+| `-scylla.nat` | `false` | The driver reaches the node through NAT that rewrites source ports. |
+| `-scylla.container` | empty | Docker container of the single node, for the restart tests, skipped when empty. |
+| `-scylla.reshard` | `2` | Shards `TestIntegrationReshard` restarts the node with. Must differ from `-scylla.shards`. |
+
+| Make variable | Default | Meaning |
+|---|---|---|
+| `SCYLLA_IMAGE` | `scylladb/scylla:2026.3.5` | ScyllaDB image. |
+| `SCYLLA_SMP` | `4` | Shards the node starts with. |
+| `SCYLLA_RESHARD` | `2` | Passed as `-scylla.reshard`. |
+| `SCYLLA_NAME` | `gocql-shardaware-scylla` | Container name, contact point of the network run and `-scylla.container`. |
+| `DOCKER_NETWORK` | `gocql-shardaware` | Docker network of the node and the network run. |
+| `RUNNER_IMAGE` | `docker:29.9.3-cli` | Image the network run executes the test binary in. It needs the Docker CLI to restart the node. |
+| `GOARCH` | `go env GOARCH` | Architecture of the test binary for the network run. |
 
 ## Operations
 
@@ -160,6 +196,15 @@ SELECT address, port, shard_id FROM system.clients;
 keyspace it should stay near zero while the client is shard-aware. On the
 client, the driver's pool and this module log at warning level when targeting
 degrades.
+
+**Node restarts.** A restarting node refuses connections, so its pool cannot
+reconnect. With the default `ConvictionPolicy` the driver marks the node down,
+reconnects it every `ReconnectInterval`, and builds a new pool once it is back.
+That pool learns the node's shards, which may have changed, from its first
+connection, and targets the remaining shards. Until then, queries go to other
+replicas. With a `ConvictionPolicy` that keeps the node up, the existing pool is
+refilled by the next queries after the node is back, and rebuilds its layout if
+the node's shard count changed.
 
 **Failure modes and what to do:**
 
@@ -184,8 +229,8 @@ degrades.
   - Cause: without targeting, the node kept assigning new connections to shards that already had one.
   - Effect: the pool stops trying until `ReconnectInterval` (default 60s) and keeps serving through the shards it has.
   - Fix: restore targeting (see the two items above).
-- **Log: "Pool rebuilt the host's connection layout"**
-  - Cause: the node restarted with a different `--smp`. This is expected after a resize.
+- **Log: "Pool rebuilt the host's connection layout because a new connection did not fit it"**
+  - Cause: a node the pool was kept for (a `ConvictionPolicy` that did not mark it down) came back with a different `--smp`. This is expected after a resize. With the default policy a resized node gets a new pool instead, and this is not logged.
   - If it repeats: different processes answer on the same address, for example a proxy in front of several nodes. Shard awareness cannot work through such a proxy.
 - **Queries are not getting faster**
   - Check that the keyspace does not use tablets (`DESCRIBE KEYSPACE`).
@@ -204,6 +249,10 @@ degrades.
   need no elevated permissions. Ports in use are skipped.
 - **Credentials.** The module handles no credentials; authentication is the
   driver's.
+- **Integration tests.** `make test-integration-network` mounts the Docker
+  daemon's socket into the test container so the restart tests can restart the
+  node. That gives the container control of the Docker host. It runs only the
+  test binary built from this repository; run it on development hosts only.
 
 ## Code map
 
@@ -214,5 +263,5 @@ degrades.
 | `configure.go` | `Configure` and its errors |
 | `tokens_test.go` | Token-to-shard vectors from `scylladb/gocql` (see `NOTICE`) |
 | `*_test.go` | Unit tests |
-| `integration_test.go` | Tests against a ScyllaDB node (`-tags integration`) |
+| `integration_test.go` | Tests against a ScyllaDB node (`-tags integration`), including restarts through `docker exec` |
 | `Makefile` | ScyllaDB container and integration test targets |

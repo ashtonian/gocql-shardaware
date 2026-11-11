@@ -1,6 +1,7 @@
 SCYLLA_IMAGE    ?= scylladb/scylla:2026.3.5
-RUNNER_IMAGE    ?= debian:13.7-slim
+RUNNER_IMAGE    ?= docker:29.9.3-cli
 SCYLLA_SMP      ?= 4
+SCYLLA_RESHARD  ?= 2
 SCYLLA_NAME     ?= gocql-shardaware-scylla
 DOCKER_NETWORK  ?= gocql-shardaware
 GOARCH          ?= $(shell go env GOARCH)
@@ -40,17 +41,20 @@ scylla-stop:
 	docker network rm $(DOCKER_NETWORK) >/dev/null 2>&1 || true
 
 # Runs the integration tests from a container on the node's network, where the
-# node sees the driver's source ports, so connections can target shards.
+# node sees the driver's source ports, so connections can target shards. The
+# container uses the Docker daemon's socket to restart the node.
 test-integration-network:
 	mkdir -p bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go test -c -race=false -tags integration -o bin/integration.test .
-	docker run --rm --network $(DOCKER_NETWORK) -v "$(CURDIR)/bin:/test:ro" $(RUNNER_IMAGE) \
-		/test/integration.test -test.v -test.count=1 \
-		-scylla.hosts=$(SCYLLA_NAME) -scylla.shards=$(SCYLLA_SMP) \
-		-scylla.metrics=http://$(SCYLLA_NAME):9180/metrics
+	docker run --rm --network $(DOCKER_NETWORK) -v "$(CURDIR)/bin:/test:ro" \
+		-v /var/run/docker.sock:/var/run/docker.sock --entrypoint /test/integration.test $(RUNNER_IMAGE) \
+		-test.v -test.count=1 \
+		-scylla.hosts=$(SCYLLA_NAME) -scylla.shards=$(SCYLLA_SMP) -scylla.reshard=$(SCYLLA_RESHARD) \
+		-scylla.metrics=http://$(SCYLLA_NAME):9180/metrics -scylla.container=$(SCYLLA_NAME)
 
 # Runs the integration tests from this host through Docker's port forwarding,
 # which rewrites source ports like NAT does.
 test-integration-nat:
 	go test -race -count=1 -tags integration -v . \
-		-scylla.hosts=127.0.0.1 -scylla.shards=$(SCYLLA_SMP) -scylla.nat
+		-scylla.hosts=127.0.0.1 -scylla.shards=$(SCYLLA_SMP) -scylla.nat \
+		-scylla.reshard=$(SCYLLA_RESHARD) -scylla.container=$(SCYLLA_NAME)
