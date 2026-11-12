@@ -133,9 +133,13 @@ make lint                       # go vet (unit and integration tags) + gofmt
 make test-race                  # unit tests, including 10,000 token-to-shard vectors
 
 make scylla-start               # one ScyllaDB node, --smp 4, on Docker network gocql-shardaware
-make test-integration-network   # tests from a container on that network: targeting, routing, cross-shard ops, restarts
-make test-integration-nat       # tests from this host through Docker port forwarding: NAT fallback, routing, restarts
+make test-integration-network   # tests from a container on that network: targeting, routing, cross-shard ops, restarts, TLS, tablets
+make test-integration-nat       # tests from this host through Docker port forwarding: NAT fallback, translated ports, routing, restarts, TLS
 make scylla-stop
+
+make scylla-cluster-start       # three ScyllaDB nodes, --smp 2, on the same network
+make test-integration-cluster   # the routing and targeting tests against every node
+make scylla-cluster-stop
 ```
 
 The `network` run is the meaningful one for shard targeting. Docker Desktop's
@@ -146,11 +150,13 @@ detects this and keeps working.
 | Test | Checks |
 |---|---|
 | `TestIntegrationQueriesRunOnTheirShard` | Once the session has a connection to every shard, every traced write is coordinated on the shard that owns its key. |
-| `TestIntegrationTargetingWithNAT` | Through NAT, queries succeed while the pool falls back from targeting. |
+| `TestIntegrationTargetingWithNAT` | Through NAT, targeted connections reach the shard-aware port at the port NAT publishes it at, through the session's address translator, and queries succeed while the pool falls back from targeting. |
 | `TestIntegrationCrossShardOps` | The node's cross-shard operations for 2000 writes, without and with shard awareness. |
 | `TestIntegrationTargetsEveryShardOnce` | Ten sessions opened in parallel, competing for source ports, each target every shard but the first connection's exactly once. |
 | `TestIntegrationRestart` | After ScyllaDB restarts, sessions reconnect to every shard, target each once and route every write to its shard. One session recovers with a new pool (the default), one by refilling its existing pool. |
 | `TestIntegrationReshard` | After ScyllaDB restarts with `-scylla.reshard` shards, both kinds of session connect to and route by the new shards. The node is restored afterwards. |
+| `TestIntegrationTLS` | The node is restarted with client encryption on `-scylla.tls-port` and the TLS shard-aware port 19142, with a certificate the test issues. A TLS session connects to every shard through the TLS shard-aware port, targets each once (through NAT: reaches it) and routes every write to its shard. The node's configuration is restored afterwards. |
+| `TestIntegrationTabletKeyspace` | Writes to a keyspace that uses tablets succeed through a shard-aware session. The cross-shard operations they cause are logged; routing by token does not reach a tablet's shard (see Limitations). The keyspace is dropped afterwards: ScyllaDB refuses to start with fewer shards while a tablets keyspace exists ("reducing shard count with tablet-enabled tables is not yet supported"), which would fail `TestIntegrationReshard` in a later run. |
 
 Every routing check traces writes and reads the coordinating shard from
 `system_traces.events`. The node coordinates a write on the shard of the
@@ -165,19 +171,26 @@ container's command on every container start.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-scylla.hosts` | `127.0.0.1` | Comma-separated contact points. Tests that count a node's shards skip with more than one. |
+| `-scylla.hosts` | `127.0.0.1` | Comma-separated contact points, one for every node. The routing and targeting tests check every node; the others skip with more than one. |
 | `-scylla.shards` | `4` | The node's `--smp`. |
 | `-scylla.metrics` | empty | Prometheus URL for `TestIntegrationCrossShardOps`, skipped when empty. |
 | `-scylla.nat` | `false` | The driver reaches the node through NAT that rewrites source ports. |
 | `-scylla.container` | empty | Docker container of the single node, for the restart tests, skipped when empty. |
-| `-scylla.reshard` | `2` | Shards `TestIntegrationReshard` restarts the node with. Must differ from `-scylla.shards`. |
+| `-scylla.reshard` | `2` | Shards `TestIntegrationReshard` restarts the node with. Must differ from `-scylla.shards`. Fewer shards only work while the node has no tablets keyspace. |
+| `-scylla.nat-ports` | `19042=29042,19142=29142` | With `-scylla.nat`, node ports NAT publishes at other ports. The test cluster's address translator maps them. |
+| `-scylla.tls-port` | `9142` | CQL port `TestIntegrationTLS` enables TLS on. |
 
 | Make variable | Default | Meaning |
 |---|---|---|
 | `SCYLLA_IMAGE` | `scylladb/scylla:2026.3.5` | ScyllaDB image. |
 | `SCYLLA_SMP` | `4` | Shards the node starts with. |
 | `SCYLLA_RESHARD` | `2` | Passed as `-scylla.reshard`. |
-| `SCYLLA_NAME` | `gocql-shardaware-scylla` | Container name, contact point of the network run and `-scylla.container`. |
+| `SCYLLA_NAME` | `gocql-shardaware-scylla` | Container name, contact point of the network run and `-scylla.container`. Cluster nodes are named `<SCYLLA_NAME>-1` to `-<SCYLLA_NODES>`. |
+| `SHARD_AWARE_HOST_PORT` | `29042` | Host port the node's shard-aware port 19042 is published at. |
+| `SHARD_AWARE_TLS_HOST_PORT` | `29142` | Host port the node's TLS shard-aware port 19142 is published at. |
+| `SCYLLA_NODES` | `3` | Nodes `scylla-cluster-start` starts. |
+| `SCYLLA_CLUSTER_SMP` | `2` | Shards of each cluster node. |
+| `SCYLLA_CLUSTER_IOCBS` | `1000` | `--max-networking-io-control-blocks` of each cluster node. The nodes share the Docker VM's `fs.aio-max-nr`; with ScyllaDB's default of 50000 per shard, a second node fails to start with "Your system does not satisfy minimum AIO requirements". |
 | `DOCKER_NETWORK` | `gocql-shardaware` | Docker network of the node and the network run. |
 | `RUNNER_IMAGE` | `docker:29.9.3-cli` | Image the network run executes the test binary in. It needs the Docker CLI to restart the node. |
 | `GOARCH` | `go env GOARCH` | Architecture of the test binary for the network run. |
@@ -263,5 +276,5 @@ the node's shard count changed.
 | `configure.go` | `Configure` and its errors |
 | `tokens_test.go` | Token-to-shard vectors from `scylladb/gocql` (see `NOTICE`) |
 | `*_test.go` | Unit tests |
-| `integration_test.go` | Tests against a ScyllaDB node (`-tags integration`), including restarts through `docker exec` |
+| `integration_test.go` | Tests against ScyllaDB nodes (`-tags integration`), including restarts and TLS through `docker exec` |
 | `Makefile` | ScyllaDB container and integration test targets |

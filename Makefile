@@ -3,11 +3,26 @@ RUNNER_IMAGE    ?= docker:29.9.3-cli
 SCYLLA_SMP      ?= 4
 SCYLLA_RESHARD  ?= 2
 SCYLLA_NAME     ?= gocql-shardaware-scylla
+# Host ports the node's shard-aware ports are published at. They differ from
+# the node's own, so through NAT only a session that translates them reaches
+# them.
+SHARD_AWARE_HOST_PORT     ?= 29042
+SHARD_AWARE_TLS_HOST_PORT ?= 29142
 DOCKER_NETWORK  ?= gocql-shardaware
 GOARCH          ?= $(shell go env GOARCH)
 
+SCYLLA_NODES         ?= 3
+SCYLLA_CLUSTER_SMP   ?= 2
+SCYLLA_CLUSTER_IOCBS ?= 1000
+
+comma := ,
+empty :=
+space := $(empty) $(empty)
+CLUSTER_HOSTS = $(subst $(space),$(comma),$(foreach i,$(shell seq 1 $(SCYLLA_NODES)),$(SCYLLA_NAME)-$(i)))
+
 .PHONY: test test-race lint scylla-start scylla-wait scylla-stop \
-	test-integration-network test-integration-nat
+	test-integration-network test-integration-nat \
+	scylla-cluster-start scylla-cluster-stop test-integration-cluster
 
 test:
 	go test ./...
@@ -21,11 +36,13 @@ lint:
 	test -z "$$(gofmt -l .)"
 
 # Starts a single ScyllaDB node with SCYLLA_SMP shards on its own Docker network,
-# publishing the CQL port, the shard-aware port and the Prometheus port.
+# publishing the CQL ports, plaintext and TLS, at the same ports, the
+# shard-aware ports at SHARD_AWARE_HOST_PORT and SHARD_AWARE_TLS_HOST_PORT, and
+# the Prometheus port.
 scylla-start:
 	docker network inspect $(DOCKER_NETWORK) >/dev/null 2>&1 || docker network create $(DOCKER_NETWORK)
 	docker run -d --name $(SCYLLA_NAME) --network $(DOCKER_NETWORK) \
-		-p 9042:9042 -p 19042:19042 -p 9180:9180 \
+		-p 9042:9042 -p 9142:9142 -p $(SHARD_AWARE_HOST_PORT):19042 -p $(SHARD_AWARE_TLS_HOST_PORT):19142 -p 9180:9180 \
 		$(SCYLLA_IMAGE) --smp $(SCYLLA_SMP) --memory 2G --overprovisioned 1 --developer-mode 1
 	$(MAKE) scylla-wait
 
@@ -57,4 +74,37 @@ test-integration-network:
 test-integration-nat:
 	go test -race -count=1 -tags integration -v . \
 		-scylla.hosts=127.0.0.1 -scylla.shards=$(SCYLLA_SMP) -scylla.nat \
+		-scylla.nat-ports=19042=$(SHARD_AWARE_HOST_PORT),19142=$(SHARD_AWARE_TLS_HOST_PORT) \
 		-scylla.reshard=$(SCYLLA_RESHARD) -scylla.container=$(SCYLLA_NAME)
+
+# Starts a cluster of SCYLLA_NODES nodes with SCYLLA_CLUSTER_SMP shards each on
+# its own Docker network, one node at a time, as ScyllaDB requires. The nodes
+# share the Docker VM's fs.aio-max-nr, so each reserves
+# SCYLLA_CLUSTER_IOCBS asynchronous I/O control blocks per shard for sockets
+# instead of the default 50000.
+scylla-cluster-start:
+	docker network inspect $(DOCKER_NETWORK) >/dev/null 2>&1 || docker network create $(DOCKER_NETWORK)
+	@for i in $$(seq 1 $(SCYLLA_NODES)); do \
+		docker run -d --name $(SCYLLA_NAME)-$$i --network $(DOCKER_NETWORK) \
+			$(SCYLLA_IMAGE) --seeds $(SCYLLA_NAME)-1 --smp $(SCYLLA_CLUSTER_SMP) --memory 1G --overprovisioned 1 --developer-mode 1 \
+			--max-networking-io-control-blocks $(SCYLLA_CLUSTER_IOCBS) >/dev/null || exit 1; \
+		until [ "$$(docker exec $(SCYLLA_NAME)-1 nodetool status 2>/dev/null | grep -c '^UN')" = "$$i" ]; do \
+			docker inspect -f '{{.State.Running}}' $(SCYLLA_NAME)-$$i | grep -q true || { docker logs --tail 50 $(SCYLLA_NAME)-$$i; exit 1; }; \
+			if docker exec $(SCYLLA_NAME)-$$i supervisorctl status scylla 2>/dev/null | grep -q FATAL; then docker logs --tail 50 $(SCYLLA_NAME)-$$i; exit 1; fi; \
+			sleep 5; \
+		done; \
+		echo "$(SCYLLA_NAME)-$$i is up"; \
+	done
+
+scylla-cluster-stop:
+	@for i in $$(seq 1 $(SCYLLA_NODES)); do docker rm -f $(SCYLLA_NAME)-$$i >/dev/null 2>&1 || true; done
+	docker network rm $(DOCKER_NETWORK) >/dev/null 2>&1 || true
+
+# Runs the integration tests that support several nodes from a container on the
+# cluster's network.
+test-integration-cluster:
+	mkdir -p bin
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go test -c -race=false -tags integration -o bin/integration.test .
+	docker run --rm --network $(DOCKER_NETWORK) -v "$(CURDIR)/bin:/test:ro" --entrypoint /test/integration.test $(RUNNER_IMAGE) \
+		-test.v -test.count=1 -test.run 'TestIntegration(QueriesRunOnTheirShard|TargetsEveryShardOnce)$$' \
+		-scylla.hosts=$(CLUSTER_HOSTS) -scylla.shards=$(SCYLLA_CLUSTER_SMP)
