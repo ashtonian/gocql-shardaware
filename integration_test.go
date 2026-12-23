@@ -227,7 +227,7 @@ func routedNodeShards(ctx context.Context, session *gocql.Session, keys []int) (
 	traces := make([][]byte, len(keys))
 	for i, k := range keys {
 		tracer := &traceIDs{}
-		err := session.Query(insertKV, k, k).WithContext(ctx).Trace(tracer).Exec()
+		err := session.Query(insertKV, k, k).Trace(tracer).ExecContext(ctx)
 		if err != nil {
 			err = fmt.Errorf("write key %d: %w", k, err)
 			return nil, err
@@ -266,7 +266,7 @@ func coordinator(ctx context.Context, session *gocql.Session, traceID []byte) (n
 		// succeeds; on several, the trace may not have reached the replica
 		// read yet.
 		err := session.Query(`SELECT source, thread FROM system_traces.events WHERE session_id = ? LIMIT 1`, traceID).
-			WithContext(ctx).Consistency(gocql.One).Scan(&source, &thread)
+			Consistency(gocql.One).ScanContext(ctx, &source, &thread)
 		if err == nil {
 			shard, parseErr := parseThreadShard(thread)
 			coordinated := nodeShard{node: source.String(), shard: shard}

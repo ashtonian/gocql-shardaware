@@ -3,7 +3,7 @@ module github.com/ashtonian/gocql-shardaware
 go 1.23
 
 require (
-	github.com/apache/cassandra-gocql-driver/v2 v2.1.2
+	github.com/apache/cassandra-gocql-driver/v2 v2.2.0
 	github.com/stretchr/testify v1.12.1
 )
 
