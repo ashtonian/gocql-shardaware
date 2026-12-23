@@ -63,6 +63,8 @@ const (
 	// are measured for.
 	measuredWrites = 2000
 	insertKV       = `INSERT INTO ` + integrationKeyspace + `.kv (k, v) VALUES (?, ?)`
+	// cqlPort is the node's CQL port.
+	cqlPort = 9042
 )
 
 // nodeSharding returns the sharding of a node with shards shards and the
@@ -76,6 +78,7 @@ func newIntegrationCluster(t *testing.T, shardAware bool) *gocql.ClusterConfig {
 	t.Helper()
 	hosts := strings.Split(*flagHosts, ",")
 	cluster := gocql.NewCluster(hosts...)
+	cluster.Port = contactPort(t, cqlPort)
 	roundRobin := gocql.RoundRobinHostPolicy()
 	cluster.PoolConfig.HostSelectionPolicy = gocql.TokenAwareHostPolicy(roundRobin, gocql.ShuffleReplicas())
 	cluster.Timeout = 10 * time.Second
@@ -118,7 +121,30 @@ func natPorts(t *testing.T) map[int]int {
 		require.NoError(t, err)
 		ports[from] = to
 	}
+	// The session's port is a published one, which the address translator
+	// must leave alone: it cannot tell it from a node port of the same number.
+	for from, to := range ports {
+		again, isNodePort := ports[to]
+		republished := isNodePort && again != to
+		require.False(t, republished,
+			"-scylla.nat-ports publishes port %d at %d, which is itself a node port published at %d", from, to, again)
+	}
 	return ports
+}
+
+// contactPort returns the port a session reaches the node's port at: the port
+// NAT publishes it at with -scylla.nat, and the port itself otherwise.
+func contactPort(t *testing.T, port int) int {
+	t.Helper()
+	if !*flagNAT {
+		return port
+	}
+	ports := natPorts(t)
+	published, ok := ports[port]
+	if !ok {
+		return port
+	}
+	return published
 }
 
 func newIntegrationSession(t *testing.T, shardAware bool) *gocql.Session {
@@ -930,7 +956,7 @@ func TestIntegrationTLS(t *testing.T) {
 	node.enableTLS(t, *flagTLSPort, certPEM, keyPEM)
 
 	cluster := newIntegrationCluster(t, false)
-	cluster.Port = *flagTLSPort
+	cluster.Port = contactPort(t, *flagTLSPort)
 	tlsConfig := &tls.Config{RootCAs: roots, ServerName: tlsServerName}
 	err := Configure(cluster, WithTLSConfig(tlsConfig))
 	require.NoError(t, err)

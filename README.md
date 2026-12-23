@@ -177,7 +177,7 @@ container's command on every container start.
 | `-scylla.nat` | `false` | The driver reaches the node through NAT that rewrites source ports. |
 | `-scylla.container` | empty | Docker container of the single node, for the restart tests, skipped when empty. |
 | `-scylla.reshard` | `2` | Shards `TestIntegrationReshard` restarts the node with. Must differ from `-scylla.shards`. Fewer shards only work while the node has no tablets keyspace. |
-| `-scylla.nat-ports` | `19042=29042,19142=29142` | With `-scylla.nat`, node ports NAT publishes at other ports. The test cluster's address translator maps them. |
+| `-scylla.nat-ports` | `19042=29042,19142=29142` | With `-scylla.nat`, node ports NAT publishes at other ports, as `port=published` pairs. The session connects to the published CQL port, and the test cluster's address translator maps the others. A published port must not be the number of a node port that is published elsewhere. |
 | `-scylla.tls-port` | `9142` | CQL port `TestIntegrationTLS` enables TLS on. |
 
 | Make variable | Default | Meaning |
@@ -186,6 +186,9 @@ container's command on every container start.
 | `SCYLLA_SMP` | `4` | Shards the node starts with. |
 | `SCYLLA_RESHARD` | `2` | Passed as `-scylla.reshard`. |
 | `SCYLLA_NAME` | `gocql-shardaware-scylla` | Container name, contact point of the network run and `-scylla.container`. Cluster nodes are named `<SCYLLA_NAME>-1` to `-<SCYLLA_NODES>`. |
+| `CQL_HOST_PORT` | `9042` | Host port the node's CQL port 9042 is published at. Change it when another process holds 9042. |
+| `CQL_TLS_HOST_PORT` | `9142` | Host port the node's TLS CQL port 9142 is published at. |
+| `METRICS_HOST_PORT` | `9180` | Host port the node's Prometheus port 9180 is published at. |
 | `SHARD_AWARE_HOST_PORT` | `29042` | Host port the node's shard-aware port 19042 is published at. |
 | `SHARD_AWARE_TLS_HOST_PORT` | `29142` | Host port the node's TLS shard-aware port 19142 is published at. |
 | `SCYLLA_NODES` | `3` | Nodes `scylla-cluster-start` starts. |

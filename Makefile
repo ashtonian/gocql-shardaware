@@ -3,6 +3,11 @@ RUNNER_IMAGE    ?= docker:29.9.3-cli
 SCYLLA_SMP      ?= 4
 SCYLLA_RESHARD  ?= 2
 SCYLLA_NAME     ?= gocql-shardaware-scylla
+# Host ports the node's CQL ports (9042, and 9142 with TLS) and Prometheus port
+# (9180) are published at. Change them when another process holds the default.
+CQL_HOST_PORT     ?= 9042
+CQL_TLS_HOST_PORT ?= 9142
+METRICS_HOST_PORT ?= 9180
 # Host ports the node's shard-aware ports are published at. They differ from
 # the node's own, so through NAT only a session that translates them reaches
 # them.
@@ -36,13 +41,14 @@ lint:
 	test -z "$$(gofmt -l .)"
 
 # Starts a single ScyllaDB node with SCYLLA_SMP shards on its own Docker network,
-# publishing the CQL ports, plaintext and TLS, at the same ports, the
-# shard-aware ports at SHARD_AWARE_HOST_PORT and SHARD_AWARE_TLS_HOST_PORT, and
-# the Prometheus port.
+# publishing the CQL ports, plaintext and TLS, at CQL_HOST_PORT and
+# CQL_TLS_HOST_PORT, the shard-aware ports at SHARD_AWARE_HOST_PORT and
+# SHARD_AWARE_TLS_HOST_PORT, and the Prometheus port at METRICS_HOST_PORT.
 scylla-start:
 	docker network inspect $(DOCKER_NETWORK) >/dev/null 2>&1 || docker network create $(DOCKER_NETWORK)
 	docker run -d --name $(SCYLLA_NAME) --network $(DOCKER_NETWORK) \
-		-p 9042:9042 -p 9142:9142 -p $(SHARD_AWARE_HOST_PORT):19042 -p $(SHARD_AWARE_TLS_HOST_PORT):19142 -p 9180:9180 \
+		-p $(CQL_HOST_PORT):9042 -p $(CQL_TLS_HOST_PORT):9142 \
+		-p $(SHARD_AWARE_HOST_PORT):19042 -p $(SHARD_AWARE_TLS_HOST_PORT):19142 -p $(METRICS_HOST_PORT):9180 \
 		$(SCYLLA_IMAGE) --smp $(SCYLLA_SMP) --memory 2G --overprovisioned 1 --developer-mode 1
 	$(MAKE) scylla-wait
 
@@ -74,7 +80,7 @@ test-integration-network:
 test-integration-nat:
 	go test -race -count=1 -tags integration -v . \
 		-scylla.hosts=127.0.0.1 -scylla.shards=$(SCYLLA_SMP) -scylla.nat \
-		-scylla.nat-ports=19042=$(SHARD_AWARE_HOST_PORT),19142=$(SHARD_AWARE_TLS_HOST_PORT) \
+		-scylla.nat-ports=9042=$(CQL_HOST_PORT),9142=$(CQL_TLS_HOST_PORT),19042=$(SHARD_AWARE_HOST_PORT),19142=$(SHARD_AWARE_TLS_HOST_PORT) \
 		-scylla.reshard=$(SCYLLA_RESHARD) -scylla.container=$(SCYLLA_NAME)
 
 # Starts a cluster of SCYLLA_NODES nodes with SCYLLA_CLUSTER_SMP shards each on
