@@ -1,5 +1,5 @@
-SCYLLA_IMAGE    ?= scylladb/scylla:2026.3.5
-RUNNER_IMAGE    ?= docker:29.9.3-cli
+SCYLLA_IMAGE    ?= scylladb/scylla:2026.4.2
+RUNNER_IMAGE    ?= docker:29.10.2-cli
 SCYLLA_SMP      ?= 4
 SCYLLA_RESHARD  ?= 2
 SCYLLA_NAME     ?= gocql-shardaware-scylla

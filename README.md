@@ -112,8 +112,8 @@ assigns each new connection to its least connected shard.
 |---|---|---|
 | `github.com/apache/cassandra-gocql-driver/v2` | unreleased (local fork through a `replace` directive in `go.mod`; `GOWORK=off` builds) | Driver, `ConnSelectionPolicy`, `TargetedHostDialer` and `HostInfo.ConnectAddressForPort` APIs |
 | `github.com/stretchr/testify` | v1.12.1 | Tests |
-| ScyllaDB | 2026.3.5 tested | Server. Any version that reports the sharding SUPPORTED options and the shard-aware port. |
-| Docker | — | Integration tests only. The network run uses the `docker:29.9.3-cli` image. |
+| ScyllaDB | 2026.3.5 and 2026.4.2 tested | Server. Any version that reports the sharding SUPPORTED options and the shard-aware port. |
+| Docker | — | Integration tests only. The network run uses the `docker:29.10.2-cli` image. |
 
 ## API
 
@@ -182,7 +182,7 @@ container's command on every container start.
 
 | Make variable | Default | Meaning |
 |---|---|---|
-| `SCYLLA_IMAGE` | `scylladb/scylla:2026.3.5` | ScyllaDB image. |
+| `SCYLLA_IMAGE` | `scylladb/scylla:2026.4.2` | ScyllaDB image. |
 | `SCYLLA_SMP` | `4` | Shards the node starts with. |
 | `SCYLLA_RESHARD` | `2` | Passed as `-scylla.reshard`. |
 | `SCYLLA_NAME` | `gocql-shardaware-scylla` | Container name, contact point of the network run and `-scylla.container`. Cluster nodes are named `<SCYLLA_NAME>-1` to `-<SCYLLA_NODES>`. |
@@ -195,7 +195,7 @@ container's command on every container start.
 | `SCYLLA_CLUSTER_SMP` | `2` | Shards of each cluster node. |
 | `SCYLLA_CLUSTER_IOCBS` | `1000` | `--max-networking-io-control-blocks` of each cluster node. The nodes share the Docker VM's `fs.aio-max-nr`; with ScyllaDB's default of 50000 per shard, a second node fails to start with "Your system does not satisfy minimum AIO requirements". |
 | `DOCKER_NETWORK` | `gocql-shardaware` | Docker network of the node and the network run. |
-| `RUNNER_IMAGE` | `docker:29.9.3-cli` | Image the network run executes the test binary in. It needs the Docker CLI to restart the node. |
+| `RUNNER_IMAGE` | `docker:29.10.2-cli` | Image the network run executes the test binary in. It needs the Docker CLI to restart the node. |
 | `GOARCH` | `go env GOARCH` | Architecture of the test binary for the network run. |
 
 ## Operations
@@ -217,7 +217,7 @@ zero while the client is shard-aware:
 sum by (scheduling_group_name) (rate(scylla_storage_proxy_replica_cross_shard_ops{scheduling_group_name=~"sl:.*"}[5m]))
 ```
 
-The other groups count the node's own work, whatever its clients do: a 2026.3.5
+The other groups count the node's own work, whatever its clients do: a 2026.4.2
 node with four shards and no client connected adds about 390 a minute in
 `main`. On the client, the driver's pool and this module log at warning level
 when targeting degrades.
