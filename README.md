@@ -5,8 +5,9 @@ Shard-aware query routing for ScyllaDB with
 
 > **Status:** prototype. It depends on driver APIs (`ConnSelectionPolicy`,
 > `HostLayout`, `TargetedHostDialer`) that are proposed upstream and not yet
-> released. `go.mod` replaces the driver with the local fork at
-> `../cassandra-gocql-driver` until a release ships them.
+> released. Until a driver release ships them, this module and every module
+> that imports it build against a fork of the driver (see
+> [Installing](#installing)).
 
 ## Overview
 
@@ -42,6 +43,30 @@ if err := shardaware.Configure(cluster); err != nil {
 }
 session, err := cluster.CreateSession()
 ```
+
+### Installing
+
+```sh
+go get github.com/ashtonian/gocql-shardaware@main
+```
+
+The driver APIs this module uses are not in a driver release yet. They are in
+the branch `cassgo-targeted-host-dialer` of
+[`github.com/ashtonian/cassandra-gocql-driver`](https://github.com/ashtonian/cassandra-gocql-driver),
+which is driver v2.2.0 plus the proposed interfaces and the fixes they are
+built on. Go ignores the `replace` directives of dependencies, so add the one
+from this module's `go.mod` to the `go.mod` of your own module:
+
+```
+replace github.com/apache/cassandra-gocql-driver/v2 => github.com/ashtonian/cassandra-gocql-driver/v2 v2.0.0-20261223220528-d4c7e94d7fe3
+```
+
+Without it the build fails with `undefined: gocql.ConnSelectionPolicy`. The
+version is the fork's commit `d4c7e94d7fe3`, which its tag
+`conn-selection-interface-2026-12-23` keeps available when the branch is
+rebased. Every package of your program then builds against the fork, so the
+fork's fixes apply to all of your sessions. Remove the directive once a driver
+release has the interfaces and this module requires that release.
 
 ### Limitations
 
@@ -110,7 +135,7 @@ assigns each new connection to its least connected shard.
 
 | Dependency | Version | Purpose |
 |---|---|---|
-| `github.com/apache/cassandra-gocql-driver/v2` | unreleased (local fork through a `replace` directive in `go.mod`; `GOWORK=off` builds) | Driver, `ConnSelectionPolicy`, `TargetedHostDialer` and `HostInfo.ConnectAddressForPort` APIs |
+| `github.com/apache/cassandra-gocql-driver/v2` | v2.2.0 plus the proposed interfaces: `github.com/ashtonian/cassandra-gocql-driver/v2` at tag `conn-selection-interface-2026-12-23`, through the `replace` directive in `go.mod` (see Installing) | Driver, `ConnSelectionPolicy`, `TargetedHostDialer` and `HostInfo.ConnectAddressForPort` APIs |
 | `github.com/stretchr/testify` | v1.12.1 | Tests |
 | ScyllaDB | 2026.3.5 and 2026.4.2 tested | Server. Any version that reports the sharding SUPPORTED options and the shard-aware port. |
 | Docker | — | Integration tests only. The network run uses the `docker:29.10.2-cli` image. |
