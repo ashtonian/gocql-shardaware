@@ -174,24 +174,41 @@ var (
 	keyTokens  []int64
 )
 
+// schemaTimeout bounds a schema statement, which takes the node far longer
+// than a read or a write: on a busy host, longer than the tests' request
+// timeout.
+const schemaTimeout = time.Minute
+
+// execSchema executes schema statements over a session of their own, which
+// waits schemaTimeout for each.
+func execSchema(t *testing.T, stmts ...string) {
+	t.Helper()
+	cluster := newIntegrationCluster(t, false)
+	cluster.Timeout = schemaTimeout
+	session, err := cluster.CreateSession()
+	require.NoError(t, err)
+	defer session.Close()
+	for _, stmt := range stmts {
+		err = session.Query(stmt).Exec()
+		require.NoError(t, err, stmt)
+	}
+}
+
 // createSchema creates the kv table, once, and returns the tokens of the keys
 // the routing tests write, 0 to testKeys-1.
 func createSchema(t *testing.T) []int64 {
 	t.Helper()
 	schemaOnce.Do(func() {
+		execSchema(t,
+			// Tablets keyspaces map tokens to shards per tablet, not by the
+			// node's sharding algorithm.
+			`CREATE KEYSPACE IF NOT EXISTS `+integrationKeyspace+` WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'enabled': false}`,
+			`CREATE TABLE IF NOT EXISTS `+integrationKeyspace+`.kv (k int PRIMARY KEY, v int)`,
+		)
 		cluster := newIntegrationCluster(t, false)
 		session, err := cluster.CreateSession()
 		require.NoError(t, err)
 		defer session.Close()
-		for _, stmt := range []string{
-			// Tablets keyspaces map tokens to shards per tablet, not by the
-			// node's sharding algorithm.
-			`CREATE KEYSPACE IF NOT EXISTS ` + integrationKeyspace + ` WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'enabled': false}`,
-			`CREATE TABLE IF NOT EXISTS ` + integrationKeyspace + `.kv (k int PRIMARY KEY, v int)`,
-		} {
-			err = session.Query(stmt).Exec()
-			require.NoError(t, err, stmt)
-		}
 		for k := 0; k < testKeys; k++ {
 			// token() selects from a row, so the key must exist.
 			err = session.Query(insertKV, k, k).Exec()
@@ -993,21 +1010,17 @@ func TestIntegrationTLS(t *testing.T) {
 // succeed; the cross-shard operations they cause are logged.
 func TestIntegrationTabletKeyspace(t *testing.T) {
 	requireSingleNode(t)
-	session := newIntegrationSession(t, true)
 	const keyspace = integrationKeyspace + "_tablets"
 	// ScyllaDB refuses to start with fewer shards while a tablets keyspace
 	// exists, which TestIntegrationReshard does.
 	t.Cleanup(func() {
-		err := session.Query(`DROP KEYSPACE IF EXISTS ` + keyspace).Exec()
-		assert.NoError(t, err)
+		execSchema(t, `DROP KEYSPACE IF EXISTS `+keyspace)
 	})
-	for _, stmt := range []string{
-		`CREATE KEYSPACE IF NOT EXISTS ` + keyspace + ` WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'enabled': true}`,
-		`CREATE TABLE IF NOT EXISTS ` + keyspace + `.kv (k int PRIMARY KEY, v int)`,
-	} {
-		err := session.Query(stmt).Exec()
-		require.NoError(t, err, stmt)
-	}
+	execSchema(t,
+		`CREATE KEYSPACE IF NOT EXISTS `+keyspace+` WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'enabled': true}`,
+		`CREATE TABLE IF NOT EXISTS `+keyspace+`.kv (k int PRIMARY KEY, v int)`,
+	)
+	session := newIntegrationSession(t, true)
 
 	var before float64
 	if *flagMetrics != "" {
