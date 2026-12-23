@@ -19,11 +19,22 @@ GOARCH          ?= $(shell go env GOARCH)
 SCYLLA_NODES         ?= 3
 SCYLLA_CLUSTER_SMP   ?= 2
 SCYLLA_CLUSTER_IOCBS ?= 1000
+# Seconds a node may take to accept CQL, or to join the cluster.
+SCYLLA_START_TIMEOUT ?= 300
 
 comma := ,
 empty :=
 space := $(empty) $(empty)
 CLUSTER_HOSTS = $(subst $(space),$(comma),$(foreach i,$(shell seq 1 $(SCYLLA_NODES)),$(SCYLLA_NAME)-$(i)))
+
+# Ends a wait for node $(1) that cannot succeed: its container has stopped,
+# ScyllaDB has exited in it (a node that fails to bootstrap leaves its
+# container running), or the shell's $deadline has passed.
+define scylla_give_up
+docker inspect -f '{{.State.Running}}' $(1) | grep -q true || { docker logs --tail 50 $(1); exit 1; }; \
+if docker exec $(1) supervisorctl status scylla 2>/dev/null | grep -Eq 'FATAL|EXITED'; then docker logs --tail 50 $(1); exit 1; fi; \
+if [ "$$(date +%s)" -ge "$$deadline" ]; then echo "$(1) is not up after $(SCYLLA_START_TIMEOUT)s"; docker logs --tail 50 $(1); exit 1; fi
+endef
 
 .PHONY: test test-race lint scylla-start scylla-wait scylla-stop \
 	test-integration-network test-integration-nat \
@@ -53,14 +64,17 @@ scylla-start:
 	$(MAKE) scylla-wait
 
 scylla-wait:
-	@until docker exec $(SCYLLA_NAME) cqlsh -e 'SELECT now() FROM system.local' >/dev/null 2>&1; do \
-		docker inspect -f '{{.State.Running}}' $(SCYLLA_NAME) | grep -q true || { docker logs --tail 50 $(SCYLLA_NAME); exit 1; }; \
+	@deadline=$$(( $$(date +%s) + $(SCYLLA_START_TIMEOUT) )); \
+	until docker exec $(SCYLLA_NAME) cqlsh -e 'SELECT now() FROM system.local' >/dev/null 2>&1; do \
+		$(call scylla_give_up,$(SCYLLA_NAME)); \
 		sleep 2; \
 	done
 	@echo "$(SCYLLA_NAME) is up"
 
+# -v removes the node's data with its container: an anonymous volume of about
+# 0.5 GB that Docker would otherwise keep.
 scylla-stop:
-	docker rm -f $(SCYLLA_NAME) >/dev/null 2>&1 || true
+	docker rm -f -v $(SCYLLA_NAME) >/dev/null 2>&1 || true
 	docker network rm $(DOCKER_NETWORK) >/dev/null 2>&1 || true
 
 # Runs the integration tests from a container on the node's network, where the
@@ -94,16 +108,16 @@ scylla-cluster-start:
 		docker run -d --name $(SCYLLA_NAME)-$$i --network $(DOCKER_NETWORK) \
 			$(SCYLLA_IMAGE) --seeds $(SCYLLA_NAME)-1 --smp $(SCYLLA_CLUSTER_SMP) --memory 1G --overprovisioned 1 --developer-mode 1 \
 			--max-networking-io-control-blocks $(SCYLLA_CLUSTER_IOCBS) >/dev/null || exit 1; \
+		deadline=$$(( $$(date +%s) + $(SCYLLA_START_TIMEOUT) )); \
 		until [ "$$(docker exec $(SCYLLA_NAME)-1 nodetool status 2>/dev/null | grep -c '^UN')" = "$$i" ]; do \
-			docker inspect -f '{{.State.Running}}' $(SCYLLA_NAME)-$$i | grep -q true || { docker logs --tail 50 $(SCYLLA_NAME)-$$i; exit 1; }; \
-			if docker exec $(SCYLLA_NAME)-$$i supervisorctl status scylla 2>/dev/null | grep -q FATAL; then docker logs --tail 50 $(SCYLLA_NAME)-$$i; exit 1; fi; \
+			$(call scylla_give_up,$(SCYLLA_NAME)-$$i); \
 			sleep 5; \
 		done; \
 		echo "$(SCYLLA_NAME)-$$i is up"; \
 	done
 
 scylla-cluster-stop:
-	@for i in $$(seq 1 $(SCYLLA_NODES)); do docker rm -f $(SCYLLA_NAME)-$$i >/dev/null 2>&1 || true; done
+	@for i in $$(seq 1 $(SCYLLA_NODES)); do docker rm -f -v $(SCYLLA_NAME)-$$i >/dev/null 2>&1 || true; done
 	docker network rm $(DOCKER_NETWORK) >/dev/null 2>&1 || true
 
 # Runs the integration tests that support several nodes from a container on the

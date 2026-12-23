@@ -142,6 +142,13 @@ make test-integration-cluster   # the routing and targeting tests against every 
 make scylla-cluster-stop
 ```
 
+`scylla-stop` and `scylla-cluster-stop` remove each node's data with its
+container. A node keeps about 0.5 GB in an anonymous Docker volume, and
+ScyllaDB refuses to bootstrap once the Docker VM's disk is nearly full: a
+cluster node then exits with `critical_disk_utilization_exception` in
+`docker logs`. If that happens, check `docker system df` and remove the
+unattached volumes that other runs left behind.
+
 The `network` run is the meaningful one for shard targeting. Docker Desktop's
 port forwarding rewrites source ports, so from the host every targeted
 connection lands on a random shard. The `nat` run checks that the driver
@@ -194,6 +201,7 @@ container's command on every container start.
 | `SCYLLA_NODES` | `3` | Nodes `scylla-cluster-start` starts. |
 | `SCYLLA_CLUSTER_SMP` | `2` | Shards of each cluster node. |
 | `SCYLLA_CLUSTER_IOCBS` | `1000` | `--max-networking-io-control-blocks` of each cluster node. The nodes share the Docker VM's `fs.aio-max-nr`; with ScyllaDB's default of 50000 per shard, a second node fails to start with "Your system does not satisfy minimum AIO requirements". |
+| `SCYLLA_START_TIMEOUT` | `300` | Seconds `scylla-start` waits for the node to accept CQL, and `scylla-cluster-start` for each node to join. The wait also ends when the node's container stops or ScyllaDB exits in it. |
 | `DOCKER_NETWORK` | `gocql-shardaware` | Docker network of the node and the network run. |
 | `RUNNER_IMAGE` | `docker:29.10.2-cli` | Image the network run executes the test binary in. It needs the Docker CLI to restart the node. |
 | `GOARCH` | `go env GOARCH` | Architecture of the test binary for the network run. |
