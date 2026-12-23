@@ -151,7 +151,7 @@ detects this and keeps working.
 |---|---|
 | `TestIntegrationQueriesRunOnTheirShard` | Once the session has a connection to every shard, every traced write is coordinated on the shard that owns its key. |
 | `TestIntegrationTargetingWithNAT` | Through NAT, targeted connections reach the shard-aware port at the port NAT publishes it at, through the session's address translator, and queries succeed while the pool falls back from targeting. |
-| `TestIntegrationCrossShardOps` | The node's cross-shard operations for 2000 writes, without and with shard awareness. |
+| `TestIntegrationCrossShardOps` | The node's cross-shard operations for client requests during 2000 writes, without and with shard awareness. With it they are fewer than a twentieth. |
 | `TestIntegrationTargetsEveryShardOnce` | Ten sessions opened in parallel, competing for source ports, each target every shard but the first connection's exactly once. |
 | `TestIntegrationRestart` | After ScyllaDB restarts, sessions reconnect to every shard, target each once and route every write to its shard. One session recovers with a new pool (the default), one by refilling its existing pool. |
 | `TestIntegrationReshard` | After ScyllaDB restarts with `-scylla.reshard` shards, both kinds of session connect to and route by the new shards. The node is restored afterwards. |
@@ -208,10 +208,19 @@ SELECT address, port, shard_id FROM system.clients;
 ```
 
 **Metrics.** The node's `scylla_storage_proxy_replica_cross_shard_ops` counter
-(Prometheus port 9180) counts operations forwarded between shards. For a vnode
-keyspace it should stay near zero while the client is shard-aware. On the
-client, the driver's pool and this module log at warning level when targeting
-degrades.
+(Prometheus port 9180) counts operations forwarded between shards, by
+scheduling group. Client requests are counted in the groups of the service
+levels, named `sl:<service level>`. For a vnode keyspace those should stay near
+zero while the client is shard-aware:
+
+```promql
+sum by (scheduling_group_name) (rate(scylla_storage_proxy_replica_cross_shard_ops{scheduling_group_name=~"sl:.*"}[5m]))
+```
+
+The other groups count the node's own work, whatever its clients do: a 2026.3.5
+node with four shards and no client connected adds about 390 a minute in
+`main`. On the client, the driver's pool and this module log at warning level
+when targeting degrades.
 
 **Node restarts.** A restarting node refuses connections, so its pool cannot
 reconnect. With the default `ConvictionPolicy` the driver marks the node down,

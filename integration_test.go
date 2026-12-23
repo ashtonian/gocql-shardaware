@@ -514,8 +514,18 @@ func TestIntegrationTargetingWithNAT(t *testing.T) {
 	assert.NotEmpty(t, targets, "targeted connections reached the published shard-aware port")
 }
 
+// crossShardOpsSample matches a sample of the node's cross-shard operations
+// counter, and captures its scheduling group and its value.
+var crossShardOpsSample = regexp.MustCompile(`^scylla_storage_proxy_replica_cross_shard_ops\{[^}]*scheduling_group_name="([^"]*)"[^}]*\} (\S+)`)
+
+// serviceLevelGroupPrefix starts the names of the scheduling groups the node
+// serves client requests in, one for every service level.
+const serviceLevelGroupPrefix = "sl:"
+
 // crossShardOps returns the node's count of operations a replica forwarded to
-// another shard.
+// another shard for client requests. The node's own periodic work crosses
+// shards too, in other scheduling groups: several hundred operations a minute
+// on a node no client is connected to.
 func crossShardOps(t *testing.T) float64 {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -533,12 +543,15 @@ func crossShardOps(t *testing.T) float64 {
 	scanner.Buffer(buffer, maxLine)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if !strings.HasPrefix(line, "scylla_storage_proxy_replica_cross_shard_ops") {
+		sample := crossShardOpsSample.FindStringSubmatch(line)
+		if sample == nil {
 			continue
 		}
-		fields := strings.Fields(line)
-		last := fields[len(fields)-1]
-		value, parseErr := strconv.ParseFloat(last, 64)
+		group := sample[1]
+		if !strings.HasPrefix(group, serviceLevelGroupPrefix) {
+			continue
+		}
+		value, parseErr := strconv.ParseFloat(sample[2], 64)
 		require.NoError(t, parseErr, line)
 		total += value
 	}
