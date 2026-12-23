@@ -6,7 +6,7 @@ Shard-aware query routing for ScyllaDB with
 > **Status:** prototype. It depends on driver APIs (`ConnSelectionPolicy`,
 > `HostLayout`, `TargetedHostDialer`) that are proposed upstream and not yet
 > released. `go.mod` replaces the driver with the local fork at
-> `../ashtonian-cassandra-gocql-driver` until a release ships them.
+> `../cassandra-gocql-driver` until a release ships them.
 
 ## Overview
 

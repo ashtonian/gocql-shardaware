@@ -14,4 +14,4 @@ require (
 
 // The driver's connection selection API is not released yet; build against
 // the local fork until it is.
-replace github.com/apache/cassandra-gocql-driver/v2 => ../ashtonian-cassandra-gocql-driver
+replace github.com/apache/cassandra-gocql-driver/v2 => ../cassandra-gocql-driver
