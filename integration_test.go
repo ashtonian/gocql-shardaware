@@ -59,18 +59,25 @@ const (
 	integrationKeyspace = "gocql_shardaware"
 	// testKeys is the number of keys of the kv table the routing tests write.
 	testKeys = 100
+	// measuredWrites is the number of writes the node's cross-shard operations
+	// are measured for.
+	measuredWrites = 2000
+	insertKV       = `INSERT INTO ` + integrationKeyspace + `.kv (k, v) VALUES (?, ?)`
 )
 
 // nodeSharding returns the sharding of a node with shards shards and the
 // default murmur3_partitioner_ignore_msb_bits.
 func nodeSharding(shards int) sharding {
-	return sharding{shards: shards, ignoreMSB: 12}
+	s := sharding{shards: shards, ignoreMSB: 12}
+	return s
 }
 
 func newIntegrationCluster(t *testing.T, shardAware bool) *gocql.ClusterConfig {
 	t.Helper()
-	cluster := gocql.NewCluster(strings.Split(*flagHosts, ",")...)
-	cluster.PoolConfig.HostSelectionPolicy = gocql.TokenAwareHostPolicy(gocql.RoundRobinHostPolicy(), gocql.ShuffleReplicas())
+	hosts := strings.Split(*flagHosts, ",")
+	cluster := gocql.NewCluster(hosts...)
+	roundRobin := gocql.RoundRobinHostPolicy()
+	cluster.PoolConfig.HostSelectionPolicy = gocql.TokenAwareHostPolicy(roundRobin, gocql.ShuffleReplicas())
 	cluster.Timeout = 10 * time.Second
 	cluster.ConnectTimeout = 10 * time.Second
 	cluster.Logger = gocql.NewLogger(gocql.LogLevelWarn)
@@ -80,14 +87,16 @@ func newIntegrationCluster(t *testing.T, shardAware bool) *gocql.ClusterConfig {
 		contact := net.ParseIP(cluster.Hosts[0])
 		published := natPorts(t)
 		cluster.AddressTranslator = gocql.AddressTranslatorFunc(func(_ net.IP, port int) (net.IP, int) {
-			if p, ok := published[port]; ok {
-				port = p
+			publishedPort, ok := published[port]
+			if !ok {
+				return contact, port
 			}
-			return contact, port
+			return contact, publishedPort
 		})
 	}
 	if shardAware {
-		require.NoError(t, Configure(cluster))
+		err := Configure(cluster)
+		require.NoError(t, err)
 	}
 	return cluster
 }
@@ -96,7 +105,8 @@ func newIntegrationCluster(t *testing.T, shardAware bool) *gocql.ClusterConfig {
 func natPorts(t *testing.T) map[int]int {
 	t.Helper()
 	ports := map[int]int{}
-	for _, pair := range strings.Split(*flagNATPorts, ",") {
+	pairs := strings.Split(*flagNATPorts, ",")
+	for _, pair := range pairs {
 		if pair == "" {
 			continue
 		}
@@ -113,7 +123,9 @@ func natPorts(t *testing.T) map[int]int {
 
 func newIntegrationSession(t *testing.T, shardAware bool) *gocql.Session {
 	t.Helper()
-	return openSession(t, newIntegrationCluster(t, shardAware))
+	cluster := newIntegrationCluster(t, shardAware)
+	session := openSession(t, cluster)
+	return session
 }
 
 func openSession(t *testing.T, cluster *gocql.ClusterConfig) *gocql.Session {
@@ -141,7 +153,8 @@ var (
 func createSchema(t *testing.T) []int64 {
 	t.Helper()
 	schemaOnce.Do(func() {
-		session, err := newIntegrationCluster(t, false).CreateSession()
+		cluster := newIntegrationCluster(t, false)
+		session, err := cluster.CreateSession()
 		require.NoError(t, err)
 		defer session.Close()
 		for _, stmt := range []string{
@@ -150,13 +163,16 @@ func createSchema(t *testing.T) []int64 {
 			`CREATE KEYSPACE IF NOT EXISTS ` + integrationKeyspace + ` WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'enabled': false}`,
 			`CREATE TABLE IF NOT EXISTS ` + integrationKeyspace + `.kv (k int PRIMARY KEY, v int)`,
 		} {
-			require.NoError(t, session.Query(stmt).Exec(), stmt)
+			err = session.Query(stmt).Exec()
+			require.NoError(t, err, stmt)
 		}
 		for k := 0; k < testKeys; k++ {
 			// token() selects from a row, so the key must exist.
-			require.NoError(t, session.Query(`INSERT INTO `+integrationKeyspace+`.kv (k, v) VALUES (?, ?)`, k, k).Exec())
+			err = session.Query(insertKV, k, k).Exec()
+			require.NoError(t, err)
 			var token int64
-			require.NoError(t, session.Query(`SELECT token(k) FROM `+integrationKeyspace+`.kv WHERE k = ?`, k).Scan(&token))
+			err = session.Query(`SELECT token(k) FROM `+integrationKeyspace+`.kv WHERE k = ?`, k).Scan(&token)
+			require.NoError(t, err)
 			keyTokens = append(keyTokens, token)
 		}
 	})
@@ -179,7 +195,8 @@ func (t *traceIDs) only() ([]byte, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(t.ids) != 1 {
-		return nil, fmt.Errorf("traced %d times", len(t.ids))
+		err := fmt.Errorf("traced %d times", len(t.ids))
+		return nil, err
 	}
 	return t.ids[0], nil
 }
@@ -210,13 +227,15 @@ func routedNodeShards(ctx context.Context, session *gocql.Session, keys []int) (
 	traces := make([][]byte, len(keys))
 	for i, k := range keys {
 		tracer := &traceIDs{}
-		err := session.Query(`INSERT INTO `+integrationKeyspace+`.kv (k, v) VALUES (?, ?)`, k, k).
-			WithContext(ctx).Trace(tracer).Exec()
+		err := session.Query(insertKV, k, k).WithContext(ctx).Trace(tracer).Exec()
 		if err != nil {
-			return nil, fmt.Errorf("write key %d: %w", k, err)
+			err = fmt.Errorf("write key %d: %w", k, err)
+			return nil, err
 		}
-		if traces[i], err = tracer.only(); err != nil {
-			return nil, fmt.Errorf("write key %d: %w", k, err)
+		traces[i], err = tracer.only()
+		if err != nil {
+			err = fmt.Errorf("write key %d: %w", k, err)
+			return nil, err
 		}
 	}
 	// The node writes traces in the background, so look them up after the
@@ -225,7 +244,8 @@ func routedNodeShards(ctx context.Context, session *gocql.Session, keys []int) (
 	for i, trace := range traces {
 		r, err := coordinator(ctx, session, trace)
 		if err != nil {
-			return nil, fmt.Errorf("trace of key %d: %w", keys[i], err)
+			err = fmt.Errorf("trace of key %d: %w", keys[i], err)
+			return nil, err
 		}
 		routed[i] = r
 	}
@@ -248,15 +268,17 @@ func coordinator(ctx context.Context, session *gocql.Session, traceID []byte) (n
 		err := session.Query(`SELECT source, thread FROM system_traces.events WHERE session_id = ? LIMIT 1`, traceID).
 			WithContext(ctx).Consistency(gocql.One).Scan(&source, &thread)
 		if err == nil {
-			shard, err := parseThreadShard(thread)
-			return nodeShard{node: source.String(), shard: shard}, err
+			shard, parseErr := parseThreadShard(thread)
+			coordinated := nodeShard{node: source.String(), shard: shard}
+			return coordinated, parseErr
 		}
 		if !errors.Is(err, gocql.ErrNotFound) {
 			return nodeShard{}, err
 		}
 		select {
 		case <-ctx.Done():
-			return nodeShard{}, fmt.Errorf("trace %x not written: %w", traceID, ctx.Err())
+			err = fmt.Errorf("trace %x not written: %w", traceID, ctx.Err())
+			return nodeShard{}, err
 		case <-ticker.C:
 		}
 	}
@@ -267,10 +289,12 @@ func coordinator(ctx context.Context, session *gocql.Session, traceID []byte) (n
 func parseThreadShard(thread string) (int, error) {
 	rest, ok := strings.CutPrefix(thread, "shard ")
 	if !ok {
-		return 0, fmt.Errorf("trace thread %q names no shard", thread)
+		err := fmt.Errorf("trace thread %q names no shard", thread)
+		return 0, err
 	}
 	digits, _, _ := strings.Cut(rest, "/")
-	return strconv.Atoi(digits)
+	shard, err := strconv.Atoi(digits)
+	return shard, err
 }
 
 // waitForEveryShard waits until writes of a key of every shard of every node
@@ -302,13 +326,18 @@ func waitForEveryShard(t *testing.T, session *gocql.Session, s sharding, tokens 
 				return
 			}
 			probes, want = shardProbes(s, tokens, owners)
-			if !assert.Len(c, probes, nodes()*s.shards, "test keys owned by every shard of every node: %v", want) {
+			everyShard := nodes() * s.shards
+			if !assert.Len(c, probes, everyShard, "test keys owned by every shard of every node: %v", want) {
 				probes = nil
 				return
 			}
 		}
 		got, err := routedNodeShards(ctx, session, probes)
-		if !assert.NoError(c, err) || !assert.Equal(c, want, got, "nodes and shards that coordinated the writes of keys %v", probes) {
+		if !assert.NoError(c, err) {
+			probes = nil
+			return
+		}
+		if !assert.Equal(c, want, got, "nodes and shards that coordinated the writes of keys %v", probes) {
 			probes = nil
 		}
 	}, time.Minute, 100*time.Millisecond)
@@ -324,18 +353,20 @@ func shardProbes(s sharding, tokens []int64, owners []nodeShard) ([]int, []nodeS
 	probed := map[nodeShard]bool{}
 	for k, token := range tokens {
 		target := nodeShard{node: owners[k].node, shard: s.shardOf(token)}
-		if !probed[target] {
-			probed[target] = true
-			probes = append(probes, k)
-			want = append(want, target)
+		if probed[target] {
+			continue
 		}
+		probed[target] = true
+		probes = append(probes, k)
+		want = append(want, target)
 	}
 	return probes, want
 }
 
 // nodes returns the number of nodes, one per contact point.
 func nodes() int {
-	return len(strings.Split(*flagHosts, ","))
+	hosts := strings.Split(*flagHosts, ",")
+	return len(hosts)
 }
 
 // assertQueriesRunOnTheirShard writes every test key and checks that the node
@@ -382,12 +413,17 @@ func recordDials(t *testing.T, cluster *gocql.ClusterConfig) *dialRecorder {
 
 func (d *dialRecorder) DialHostTarget(ctx context.Context, host *gocql.HostInfo, target gocql.DialTarget) (*gocql.DialedHost, error) {
 	dialed, err := d.Dialer.DialHostTarget(ctx, host, target)
-	if err == nil && dialed.Targeted {
-		d.mu.Lock()
-		d.targeted[dialedTarget{hostID: host.HostID(), slot: target.Slot, slots: target.Slots}]++
-		d.mu.Unlock()
+	if err != nil {
+		return dialed, err
 	}
-	return dialed, err
+	if !dialed.Targeted {
+		return dialed, nil
+	}
+	recorded := dialedTarget{hostID: host.HostID(), slot: target.Slot, slots: target.Slots}
+	d.mu.Lock()
+	d.targeted[recorded]++
+	d.mu.Unlock()
+	return dialed, nil
 }
 
 func (d *dialRecorder) reset() {
@@ -412,7 +448,8 @@ func (d *dialRecorder) targets() map[dialedTarget]int {
 func assertTargetedEveryShardOnce(t *testing.T, dials *dialRecorder, shards int) {
 	t.Helper()
 	targets := dials.targets()
-	assert.Len(t, targets, nodes()*(shards-1), "targeted connections: %v", targets)
+	allButOne := nodes() * (shards - 1)
+	assert.Len(t, targets, allButOne, "targeted connections: %v", targets)
 	for target, n := range targets {
 		assert.Equal(t, shards, target.slots, "shards of target %+v", target)
 		assert.Equal(t, 1, n, "connections targeted at %+v", target)
@@ -444,9 +481,11 @@ func TestIntegrationTargetingWithNAT(t *testing.T) {
 	dials := recordDials(t, cluster)
 	session := openSession(t, cluster)
 	for k := 0; k < testKeys; k++ {
-		require.NoError(t, session.Query(`INSERT INTO `+integrationKeyspace+`.kv (k, v) VALUES (?, ?)`, k, k).Exec())
+		err := session.Query(insertKV, k, k).Exec()
+		require.NoError(t, err)
 	}
-	assert.NotEmpty(t, dials.targets(), "targeted connections reached the published shard-aware port")
+	targets := dials.targets()
+	assert.NotEmpty(t, targets, "targeted connections reached the published shard-aware port")
 }
 
 // crossShardOps returns the node's count of operations a replica forwarded to
@@ -462,19 +501,23 @@ func crossShardOps(t *testing.T) float64 {
 	defer resp.Body.Close()
 
 	var total float64
+	const maxLine = 1 << 20
+	buffer := make([]byte, maxLine)
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 1<<20), 1<<20)
+	scanner.Buffer(buffer, maxLine)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "scylla_storage_proxy_replica_cross_shard_ops") {
 			continue
 		}
 		fields := strings.Fields(line)
-		value, err := strconv.ParseFloat(fields[len(fields)-1], 64)
-		require.NoError(t, err, line)
+		last := fields[len(fields)-1]
+		value, parseErr := strconv.ParseFloat(last, 64)
+		require.NoError(t, parseErr, line)
 		total += value
 	}
-	require.NoError(t, scanner.Err())
+	err = scanner.Err()
+	require.NoError(t, err)
 	return total
 }
 
@@ -490,23 +533,29 @@ func TestIntegrationCrossShardOps(t *testing.T) {
 	requireSingleNode(t)
 	tokens := createSchema(t)
 
+	s := nodeSharding(*flagShards)
+
 	measure := func(shardAware bool) float64 {
 		session := newIntegrationSession(t, shardAware)
 		if shardAware {
-			waitForEveryShard(t, session, nodeSharding(*flagShards), tokens)
+			waitForEveryShard(t, session, s, tokens)
 		}
 		before := crossShardOps(t)
-		for k := 0; k < 2000; k++ {
-			require.NoError(t, session.Query(`INSERT INTO `+integrationKeyspace+`.kv (k, v) VALUES (?, ?)`, k, k).Exec())
+		for k := 0; k < measuredWrites; k++ {
+			err := session.Query(insertKV, k, k).Exec()
+			require.NoError(t, err)
 		}
-		return crossShardOps(t) - before
+		after := crossShardOps(t)
+		crossed := after - before
+		return crossed
 	}
 
 	unaware := measure(false)
 	aware := measure(true)
-	t.Logf("cross-shard operations for 2000 writes: %v without shard awareness, %v with", unaware, aware)
+	t.Logf("cross-shard operations for %d writes: %v without shard awareness, %v with", measuredWrites, unaware, aware)
 	assert.Greater(t, unaware, 0.0, "writes without shard awareness hop shards")
-	assert.Less(t, aware, unaware/20, fmt.Sprintf("shard awareness removes cross-shard hops (%v vs %v)", aware, unaware))
+	limit := unaware / 20
+	assert.Less(t, aware, limit, "shard awareness removes cross-shard hops (%v vs %v)", aware, unaware)
 }
 
 // TestIntegrationTargetsEveryShardOnce opens sessions in parallel and checks
@@ -519,7 +568,8 @@ func TestIntegrationTargetsEveryShardOnce(t *testing.T) {
 	tokens := createSchema(t)
 	s := nodeSharding(*flagShards)
 	for i := 0; i < 10; i++ {
-		t.Run(fmt.Sprintf("session %d", i), func(t *testing.T) {
+		name := fmt.Sprintf("session %d", i)
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			cluster := newIntegrationCluster(t, true)
 			dials := recordDials(t, cluster)
@@ -541,29 +591,37 @@ func requireNode(t *testing.T) scyllaNode {
 	if *flagContainer == "" {
 		t.Skip("requires -scylla.container")
 	}
-	return scyllaNode{container: *flagContainer}
+	node := scyllaNode{container: *flagContainer}
+	return node
 }
 
 // exec runs args in the container with stdin, and returns their output.
 func (n scyllaNode) exec(ctx context.Context, stdin string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "docker", append([]string{"exec", "-i", n.container}, args...)...)
+	dockerArgs := append([]string{"exec", "-i", n.container}, args...)
+	cmd := exec.CommandContext(ctx, "docker", dockerArgs...)
 	cmd.Stdin = strings.NewReader(stdin)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("docker exec %s %s: %w: %s", n.container, strings.Join(args, " "), err, out)
+		command := strings.Join(args, " ")
+		err = fmt.Errorf("docker exec %s %s: %w: %s", n.container, command, err, out)
+		return "", err
 	}
-	return string(out), nil
+	output := string(out)
+	return output, nil
 }
 
 // logs returns the last lines of the container's log.
 func (n scyllaNode) logs() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "logs", "--tail", "80", n.container).CombinedOutput()
+	cmd := exec.CommandContext(ctx, "docker", "logs", "--tail", "80", n.container)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Sprintf("docker logs %s: %v: %s", n.container, err, out)
+		failure := fmt.Sprintf("docker logs %s: %v: %s", n.container, err, out)
+		return failure
 	}
-	return string(out)
+	lines := string(out)
+	return lines
 }
 
 func (n scyllaNode) mustExec(t *testing.T, stdin string, args ...string) string {
@@ -584,20 +642,24 @@ func (n scyllaNode) restart(t *testing.T, whileStopped func()) {
 	whileStopped()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	if _, err := n.exec(ctx, "", "supervisorctl", "start", "scylla"); err != nil {
-		t.Fatalf("%v\nlast lines of the container's log:\n%s", err, n.logs())
+	_, err := n.exec(ctx, "", "supervisorctl", "start", "scylla")
+	if err != nil {
+		logs := n.logs()
+		t.Fatalf("%v\nlast lines of the container's log:\n%s", err, logs)
 	}
 	ok := assert.Eventually(t, func() bool {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_, err := n.exec(ctx, "", "cqlsh", "-e", "SELECT now() FROM system.local")
-		return err == nil
+		probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelProbe()
+		_, probeErr := n.exec(probeCtx, "", "cqlsh", "-e", "SELECT now() FROM system.local")
+		served := probeErr == nil
+		return served
 	}, 3*time.Minute, time.Second, "ScyllaDB serves CQL after the restart")
 	if !ok {
 		// supervisorctl status exits non-zero unless the program runs, so its
 		// error holds the status.
-		status, err := n.exec(ctx, "", "supervisorctl", "status", "scylla")
-		t.Fatalf("supervisorctl status: %s %v\nlast lines of the container's log:\n%s", status, err, n.logs())
+		status, statusErr := n.exec(ctx, "", "supervisorctl", "status", "scylla")
+		logs := n.logs()
+		t.Fatalf("supervisorctl status: %s %v\nlast lines of the container's log:\n%s", status, statusErr, logs)
 	}
 }
 
@@ -610,7 +672,8 @@ var smpArg = regexp.MustCompile(`--smp[= ]\d+`)
 
 func (n scyllaNode) conf(t *testing.T) string {
 	t.Helper()
-	return n.mustExec(t, "", "cat", dockerConf)
+	conf := n.mustExec(t, "", "cat", dockerConf)
+	return conf
 }
 
 func (n scyllaNode) setConf(t *testing.T, conf string) {
@@ -624,8 +687,10 @@ func (n scyllaNode) restartWithShards(t *testing.T, shards int, whileStopped fun
 	t.Helper()
 	conf := n.conf(t)
 	require.Regexp(t, smpArg, conf, "%s sets the shards ScyllaDB starts with", dockerConf)
+	smp := "--smp " + strconv.Itoa(shards)
+	resharded := smpArg.ReplaceAllString(conf, smp)
 	n.restart(t, func() {
-		n.setConf(t, smpArg.ReplaceAllString(conf, "--smp "+strconv.Itoa(shards)))
+		n.setConf(t, resharded)
 		whileStopped()
 	})
 }
@@ -636,9 +701,11 @@ func (n scyllaNode) restoreShardsOnCleanup(t *testing.T) {
 	t.Helper()
 	conf := n.conf(t)
 	t.Cleanup(func() {
-		if n.conf(t) != conf {
-			n.restart(t, func() { n.setConf(t, conf) })
+		current := n.conf(t)
+		if current == conf {
+			return
 		}
+		n.restart(t, func() { n.setConf(t, conf) })
 	})
 }
 
@@ -689,13 +756,15 @@ func newRestartingSessions(t *testing.T) []restartingSession {
 		downs := &hostDowns{}
 		cluster.Metadata.HostListener.HostStateChangeListener = downs
 		dials := recordDials(t, cluster)
-		sessions = append(sessions, restartingSession{
+		session := openSession(t, cluster)
+		rs := restartingSession{
 			name:         r.name,
-			session:      openSession(t, cluster),
+			session:      session,
 			dials:        dials,
 			downs:        downs,
 			wantHostDown: r.hostDown,
-		})
+		}
+		sessions = append(sessions, rs)
 	}
 	return sessions
 }
@@ -708,7 +777,8 @@ func assertRecovered(t *testing.T, sessions []restartingSession, s sharding, tok
 		t.Run(rs.name, func(t *testing.T) {
 			waitForEveryShard(t, rs.session, s, tokens)
 			assertQueriesRunOnTheirShard(t, rs.session, s, tokens)
-			assert.Equal(t, rs.wantHostDown, rs.downs.n.Load() > 0, "host marked down")
+			markedDown := rs.downs.n.Load() > 0
+			assert.Equal(t, rs.wantHostDown, markedDown, "host marked down")
 			if !*flagNAT {
 				assertTargetedEveryShardOnce(t, rs.dials, s.shards)
 			}
@@ -748,22 +818,26 @@ func TestIntegrationReshard(t *testing.T) {
 	// Registered before the sessions, so they are closed before the restore.
 	node.restoreShardsOnCleanup(t)
 	sessions := newRestartingSessions(t)
+	before := nodeSharding(*flagShards)
 	for _, rs := range sessions {
-		waitForEveryShard(t, rs.session, nodeSharding(*flagShards), tokens)
+		waitForEveryShard(t, rs.session, before, tokens)
 	}
 
 	node.restartWithShards(t, *flagReshard, func() { resetDials(sessions) })
 
-	assertRecovered(t, sessions, nodeSharding(*flagReshard), tokens)
+	after := nodeSharding(*flagReshard)
+	assertRecovered(t, sessions, after, tokens)
 }
 
 // scyllaYAML is the configuration file of the node.
 const scyllaYAML = "/etc/scylla/scylla.yaml"
 
+var clientEncryption = regexp.MustCompile(`(?m)^client_encryption_options:`)
+
 // clientTLS returns the configuration that TestIntegrationTLS appends to
 // scylla.yaml: TLS on separate ports, next to the plaintext ones.
 func clientTLS(tlsPort int) string {
-	return fmt.Sprintf(`
+	conf := fmt.Sprintf(`
 client_encryption_options:
   enabled: true
   certificate: /etc/scylla/tls/node.crt
@@ -771,6 +845,7 @@ client_encryption_options:
 native_transport_port_ssl: %d
 native_shard_aware_transport_port_ssl: 19142
 `, tlsPort)
+	return conf
 }
 
 // enableTLS restarts ScyllaDB with client encryption on tlsPort and its TLS
@@ -779,15 +854,20 @@ native_shard_aware_transport_port_ssl: 19142
 func (n scyllaNode) enableTLS(t *testing.T, tlsPort int, certPEM, keyPEM []byte) {
 	t.Helper()
 	conf := n.mustExec(t, "", "cat", scyllaYAML)
-	require.NotRegexp(t, regexp.MustCompile(`(?m)^client_encryption_options:`), conf, "%s already configures client encryption", scyllaYAML)
+	require.NotRegexp(t, clientEncryption, conf, "%s already configures client encryption", scyllaYAML)
+	const writeYAML = "cat > " + scyllaYAML
 	t.Cleanup(func() {
-		n.restart(t, func() { n.mustExec(t, conf, "sh", "-c", "cat > "+scyllaYAML) })
+		n.restart(t, func() { n.mustExec(t, conf, "sh", "-c", writeYAML) })
 	})
+	encryption := clientTLS(tlsPort)
+	tlsConf := conf + encryption
+	cert := string(certPEM)
+	key := string(keyPEM)
 	n.restart(t, func() {
 		n.mustExec(t, "", "mkdir", "-p", "/etc/scylla/tls")
-		n.mustExec(t, string(certPEM), "sh", "-c", "cat > /etc/scylla/tls/node.crt")
-		n.mustExec(t, string(keyPEM), "sh", "-c", "cat > /etc/scylla/tls/node.key")
-		n.mustExec(t, conf+clientTLS(tlsPort), "sh", "-c", "cat > "+scyllaYAML)
+		n.mustExec(t, cert, "sh", "-c", "cat > /etc/scylla/tls/node.crt")
+		n.mustExec(t, key, "sh", "-c", "cat > /etc/scylla/tls/node.key")
+		n.mustExec(t, tlsConf, "sh", "-c", writeYAML)
 	})
 }
 
@@ -800,11 +880,14 @@ func newTestCertificate(t *testing.T) (*x509.CertPool, []byte, []byte) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
+	now := time.Now()
+	notBefore := now.Add(-time.Hour)
+	notAfter := now.Add(24 * time.Hour)
 	caTemplate := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "gocql-shardaware test CA"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
 		IsCA:                  true,
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign,
@@ -820,8 +903,8 @@ func newTestCertificate(t *testing.T) (*x509.CertPool, []byte, []byte) {
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: tlsServerName},
 		DNSNames:     []string{tlsServerName},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
@@ -832,9 +915,9 @@ func newTestCertificate(t *testing.T) (*x509.CertPool, []byte, []byte) {
 
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
-	return pool,
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	return pool, certPEM, keyPEM
 }
 
 // TestIntegrationTLS enables client encryption on the node and checks that a
@@ -848,7 +931,9 @@ func TestIntegrationTLS(t *testing.T) {
 
 	cluster := newIntegrationCluster(t, false)
 	cluster.Port = *flagTLSPort
-	require.NoError(t, Configure(cluster, WithTLSConfig(&tls.Config{RootCAs: roots, ServerName: tlsServerName})))
+	tlsConfig := &tls.Config{RootCAs: roots, ServerName: tlsServerName}
+	err := Configure(cluster, WithTLSConfig(tlsConfig))
+	require.NoError(t, err)
 	dials := recordDials(t, cluster)
 	session := openSession(t, cluster)
 	s := nodeSharding(*flagShards)
@@ -856,10 +941,11 @@ func TestIntegrationTLS(t *testing.T) {
 	waitForEveryShard(t, session, s, tokens)
 	assertQueriesRunOnTheirShard(t, session, s, tokens)
 	if *flagNAT {
-		assert.NotEmpty(t, dials.targets(), "targeted connections reached the published TLS shard-aware port")
-	} else {
-		assertTargetedEveryShardOnce(t, dials, s.shards)
+		targets := dials.targets()
+		assert.NotEmpty(t, targets, "targeted connections reached the published TLS shard-aware port")
+		return
 	}
+	assertTargetedEveryShardOnce(t, dials, s.shards)
 }
 
 // TestIntegrationTabletKeyspace writes to a keyspace that uses tablets, whose
@@ -873,23 +959,28 @@ func TestIntegrationTabletKeyspace(t *testing.T) {
 	// ScyllaDB refuses to start with fewer shards while a tablets keyspace
 	// exists, which TestIntegrationReshard does.
 	t.Cleanup(func() {
-		assert.NoError(t, session.Query(`DROP KEYSPACE IF EXISTS `+keyspace).Exec())
+		err := session.Query(`DROP KEYSPACE IF EXISTS ` + keyspace).Exec()
+		assert.NoError(t, err)
 	})
 	for _, stmt := range []string{
 		`CREATE KEYSPACE IF NOT EXISTS ` + keyspace + ` WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'enabled': true}`,
 		`CREATE TABLE IF NOT EXISTS ` + keyspace + `.kv (k int PRIMARY KEY, v int)`,
 	} {
-		require.NoError(t, session.Query(stmt).Exec(), stmt)
+		err := session.Query(stmt).Exec()
+		require.NoError(t, err, stmt)
 	}
 
 	var before float64
 	if *flagMetrics != "" {
 		before = crossShardOps(t)
 	}
-	for k := 0; k < 2000; k++ {
-		require.NoError(t, session.Query(`INSERT INTO `+keyspace+`.kv (k, v) VALUES (?, ?)`, k, k).Exec())
+	for k := 0; k < measuredWrites; k++ {
+		err := session.Query(`INSERT INTO `+keyspace+`.kv (k, v) VALUES (?, ?)`, k, k).Exec()
+		require.NoError(t, err)
 	}
-	if *flagMetrics != "" {
-		t.Logf("cross-shard operations for 2000 writes to a tablets keyspace: %v", crossShardOps(t)-before)
+	if *flagMetrics == "" {
+		return
 	}
+	after := crossShardOps(t)
+	t.Logf("cross-shard operations for %d writes to a tablets keyspace: %v", measuredWrites, after-before)
 }
