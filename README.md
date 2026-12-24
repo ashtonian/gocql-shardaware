@@ -4,9 +4,10 @@ Shard-aware query routing for ScyllaDB with
 [`github.com/apache/cassandra-gocql-driver/v2`](https://github.com/apache/cassandra-gocql-driver).
 
 > **Status:** prototype. It depends on driver APIs (`ConnSelectionPolicy`,
-> `HostLayout`, `TargetedHostDialer`) that are proposed upstream and not yet
-> released. Until a driver release ships them, this module and every module
-> that imports it build against a fork of the driver (see
+> `HostLayout`, `TargetedHostDialer`) that are proposed upstream in
+> [apache/cassandra-gocql-driver#1995](https://github.com/apache/cassandra-gocql-driver/pull/1995)
+> and not yet released. Until a driver release ships them, this module and
+> every module that imports it build against a fork of the driver (see
 > [Installing](#installing)).
 
 ## Overview
@@ -54,14 +55,15 @@ The driver APIs this module uses are not in a driver release yet. They are in
 the branch `cassgo-targeted-host-dialer` of
 [`github.com/ashtonian/cassandra-gocql-driver`](https://github.com/ashtonian/cassandra-gocql-driver),
 which is driver v2.2.0 plus the proposed interfaces and the fixes they are
-built on. Go ignores the `replace` directives of dependencies, so add the one
+built on, and is the branch of the pull request above. Go ignores the `replace` directives of dependencies, so add the one
 from this module's `go.mod` to the `go.mod` of your own module:
 
 ```
 replace github.com/apache/cassandra-gocql-driver/v2 => github.com/ashtonian/cassandra-gocql-driver/v2 v2.0.0-20261223220528-d4c7e94d7fe3
 ```
 
-Without it the build fails with `undefined: gocql.ConnSelectionPolicy`. The
+Without it the build fails with errors such as
+`undefined: gocql.TargetedHostDialer`. The
 version is the fork's commit `d4c7e94d7fe3`, which its tag
 `conn-selection-interface-2026-12-23` keeps available when the branch is
 rebased. Every package of your program then builds against the fork, so the
