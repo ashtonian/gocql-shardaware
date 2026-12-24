@@ -20,6 +20,12 @@
 // connection of its shard. Dialer connects to the node's shard-aware port so
 // that every connection lands on the shard the driver asks for.
 //
+// The partitions of a table that uses tablets are assigned to nodes and shards
+// one tablet at a time instead of by token. A node sends the tablet of a query
+// that reached the wrong node or shard along with the response, and Configure
+// makes the session route later queries to the nodes and shards of the tablets
+// it learned this way.
+//
 // See the README for the configuration, limitations and operations guide.
 package shardaware
 
@@ -27,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"slices"
 	"strconv"
 
 	gocql "github.com/apache/cassandra-gocql-driver/v2"
@@ -54,18 +61,35 @@ const (
 //
 // Queries are routed by the token gocql.TokenAwareHostPolicy chose the node
 // for, so Policy has no effect on queries to hosts chosen by other policies.
+//
+// Policy alone does not know the tablets of a table, and sends the queries to
+// tables that use them to arbitrary shards. Use ConfigureRouting to route both.
 func Policy() gocql.ConnSelectionPolicy {
 	return policy{}
 }
 
-type policy struct{}
+// policy is the gocql.ConnSelectionPolicy of Policy, and of ConfigureRouting
+// with the tablets of the session.
+type policy struct {
+	tablets *tabletCache
+}
 
-func (policy) HostLayout(host *gocql.HostInfo, supported map[string][]string) gocql.HostLayout {
+func (p policy) HostLayout(host *gocql.HostInfo, supported map[string][]string) gocql.HostLayout {
 	s, err := parseSharding(supported)
 	if err != nil {
 		return unshardedLayout{}
 	}
-	return layout{sharding: s}
+	l := layout{sharding: s}
+	if p.tablets == nil {
+		return l
+	}
+	hostID, err := gocql.ParseUUID(host.HostID())
+	if err != nil {
+		// Tablets name their nodes by ID.
+		return l
+	}
+	withTablets := tabletLayout{layout: l, hostID: hostID, tablets: p.tablets}
+	return withTablets
 }
 
 // unshardedLayout is the gocql.HostLayout of a node that does not report a
@@ -148,6 +172,47 @@ func (l layout) PreferredSlot(req gocql.ConnRequest) (int, bool) {
 		return 0, false
 	}
 	return l.sharding.shardOf(token), true
+}
+
+// tabletLayout is the gocql.HostLayout of a sharded node in a session that
+// learns tablets.
+type tabletLayout struct {
+	layout
+	hostID  gocql.UUID
+	tablets *tabletCache
+}
+
+func (l tabletLayout) PreferredSlot(req gocql.ConnRequest) (int, bool) {
+	token, ok := req.Murmur3Token()
+	if !ok {
+		return 0, false
+	}
+	stmt := req.Statement()
+	name := tableName{keyspace: stmt.Keyspace(), table: stmt.Table()}
+	shard, ok := l.shardOf(name, token)
+	return shard, ok
+}
+
+// shardOf returns the shard that serves the tablet of a token. The sharding
+// algorithm of the node decides if the tablet is not known. For a table that
+// does not use tablets it is right, and otherwise the node sends the tablet with
+// its response unless the shard was the right one by chance.
+func (l tabletLayout) shardOf(name tableName, token int64) (int, bool) {
+	t, ok := l.tablets.find(name, token)
+	if !ok {
+		return l.sharding.shardOf(token), true
+	}
+	i := slices.Index(t.hosts, l.hostID)
+	if i < 0 {
+		// The node has to forward the request, whichever shard receives it.
+		return 0, false
+	}
+	shard := int(t.shards[i])
+	if shard < 0 || shard >= l.sharding.shards {
+		// The tablet was learned before the node restarted with fewer shards.
+		return 0, false
+	}
+	return shard, true
 }
 
 func option(supported map[string][]string, key string) string {

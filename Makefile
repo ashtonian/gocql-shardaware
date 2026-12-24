@@ -19,6 +19,9 @@ GOARCH          ?= $(shell go env GOARCH)
 SCYLLA_NODES         ?= 3
 SCYLLA_CLUSTER_SMP   ?= 2
 SCYLLA_CLUSTER_IOCBS ?= 1000
+# Whether test-integration-cluster ends with removing a node. The cluster has to
+# be started again after that.
+SCYLLA_DECOMMISSION  ?= false
 # Seconds a node may take to accept CQL, or to join the cluster.
 SCYLLA_START_TIMEOUT ?= 300
 
@@ -107,7 +110,7 @@ scylla-cluster-start:
 	@for i in $$(seq 1 $(SCYLLA_NODES)); do \
 		docker run -d --name $(SCYLLA_NAME)-$$i --network $(DOCKER_NETWORK) \
 			$(SCYLLA_IMAGE) --seeds $(SCYLLA_NAME)-1 --smp $(SCYLLA_CLUSTER_SMP) --memory 1G --overprovisioned 1 --developer-mode 1 \
-			--max-networking-io-control-blocks $(SCYLLA_CLUSTER_IOCBS) >/dev/null || exit 1; \
+			--max-networking-io-control-blocks $(SCYLLA_CLUSTER_IOCBS) --api-address 0.0.0.0 >/dev/null || exit 1; \
 		deadline=$$(( $$(date +%s) + $(SCYLLA_START_TIMEOUT) )); \
 		until [ "$$(docker exec $(SCYLLA_NAME)-1 nodetool status 2>/dev/null | grep -c '^UN')" = "$$i" ]; do \
 			$(call scylla_give_up,$(SCYLLA_NAME)-$$i); \
@@ -126,5 +129,6 @@ test-integration-cluster:
 	mkdir -p bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go test -c -race=false -tags integration -o bin/integration.test .
 	docker run --rm --network $(DOCKER_NETWORK) -v "$(CURDIR)/bin:/test:ro" --entrypoint /test/integration.test $(RUNNER_IMAGE) \
-		-test.v -test.count=1 -test.run 'TestIntegration(QueriesRunOnTheirShard|TargetsEveryShardOnce)$$' \
-		-scylla.hosts=$(CLUSTER_HOSTS) -scylla.shards=$(SCYLLA_CLUSTER_SMP)
+		-test.v -test.count=1 -test.run 'TestIntegration(QueriesRunOnTheirShard|TargetsEveryShardOnce|TabletRouting|TabletChanges)$$' \
+		-scylla.hosts=$(CLUSTER_HOSTS) -scylla.shards=$(SCYLLA_CLUSTER_SMP) -scylla.api-port=10000 \
+		-scylla.decommission=$(SCYLLA_DECOMMISSION)

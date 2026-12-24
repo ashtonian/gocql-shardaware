@@ -45,14 +45,16 @@ import (
 )
 
 var (
-	flagHosts     = flag.String("scylla.hosts", "127.0.0.1", "comma separated ScyllaDB contact points, one for every node")
-	flagShards    = flag.Int("scylla.shards", 4, "shards of every ScyllaDB node (its --smp)")
-	flagMetrics   = flag.String("scylla.metrics", "", "ScyllaDB Prometheus endpoint, e.g. http://127.0.0.1:9180/metrics; metric tests are skipped when empty")
-	flagNAT       = flag.Bool("scylla.nat", false, "the driver reaches ScyllaDB through NAT that rewrites source ports, as through Docker Desktop port forwarding")
-	flagContainer = flag.String("scylla.container", "", "Docker container of the single ScyllaDB node, which the restart tests restart through docker exec; they are skipped when empty")
-	flagReshard   = flag.Int("scylla.reshard", 2, "shards TestIntegrationReshard restarts the node with")
-	flagNATPorts  = flag.String("scylla.nat-ports", "19042=29042,19142=29142", "with -scylla.nat, node ports that NAT publishes at other ports, as port=published pairs")
-	flagTLSPort   = flag.Int("scylla.tls-port", 9142, "CQL port TestIntegrationTLS enables TLS on; the node's TLS shard-aware port is 19142")
+	flagHosts        = flag.String("scylla.hosts", "127.0.0.1", "comma separated ScyllaDB contact points, one for every node")
+	flagShards       = flag.Int("scylla.shards", 4, "shards of every ScyllaDB node (its --smp)")
+	flagMetrics      = flag.String("scylla.metrics", "", "ScyllaDB Prometheus endpoint, e.g. http://127.0.0.1:9180/metrics; metric tests are skipped when empty")
+	flagNAT          = flag.Bool("scylla.nat", false, "the driver reaches ScyllaDB through NAT that rewrites source ports, as through Docker Desktop port forwarding")
+	flagContainer    = flag.String("scylla.container", "", "Docker container of the single ScyllaDB node, which the restart tests restart through docker exec; they are skipped when empty")
+	flagReshard      = flag.Int("scylla.reshard", 2, "shards TestIntegrationReshard restarts the node with")
+	flagNATPorts     = flag.String("scylla.nat-ports", "19042=29042,19142=29142", "with -scylla.nat, node ports that NAT publishes at other ports, as port=published pairs")
+	flagAPIPort      = flag.Int("scylla.api-port", 0, "port of the nodes' REST API, which the tests that move tablets use; they are skipped when 0")
+	flagDecommission = flag.Bool("scylla.decommission", false, "let TestIntegrationTabletChanges remove a node from the cluster for good")
+	flagTLSPort      = flag.Int("scylla.tls-port", 9142, "CQL port TestIntegrationTLS enables TLS on; the node's TLS shard-aware port is 19142")
 )
 
 const (
@@ -234,14 +236,17 @@ func (t *traceIDs) Trace(id []byte) {
 	t.ids = append(t.ids, id)
 }
 
-func (t *traceIDs) only() ([]byte, error) {
+// last returns the trace of the last attempt. A node that no longer has the
+// prepared statement traces the attempt too, before the driver prepares it again
+// on the same connection.
+func (t *traceIDs) last() ([]byte, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.ids) != 1 {
-		err := fmt.Errorf("traced %d times", len(t.ids))
+	if len(t.ids) == 0 {
+		err := errors.New("not traced")
 		return nil, err
 	}
-	return t.ids[0], nil
+	return t.ids[len(t.ids)-1], nil
 }
 
 // nodeShard is a shard of a node, by the node's address.
@@ -267,15 +272,23 @@ func routedShards(ctx context.Context, session *gocql.Session, keys []int) ([]in
 // routedNodeShards writes keys with tracing and returns the node and shard
 // that coordinated each write.
 func routedNodeShards(ctx context.Context, session *gocql.Session, keys []int) ([]nodeShard, error) {
+	routed, err := routedStatementShards(ctx, session, insertKV, keys)
+	return routed, err
+}
+
+// routedStatementShards executes insert, which writes a key and a value, for
+// each of keys with tracing, and returns the node and shard that coordinated
+// each write.
+func routedStatementShards(ctx context.Context, session *gocql.Session, insert string, keys []int) ([]nodeShard, error) {
 	traces := make([][]byte, len(keys))
 	for i, k := range keys {
 		tracer := &traceIDs{}
-		err := session.Query(insertKV, k, k).Trace(tracer).ExecContext(ctx)
+		err := session.Query(insert, k, k).Trace(tracer).ExecContext(ctx)
 		if err != nil {
 			err = fmt.Errorf("write key %d: %w", k, err)
 			return nil, err
 		}
-		traces[i], err = tracer.only()
+		traces[i], err = tracer.last()
 		if err != nil {
 			err = fmt.Errorf("write key %d: %w", k, err)
 			return nil, err
@@ -1002,37 +1015,4 @@ func TestIntegrationTLS(t *testing.T) {
 		return
 	}
 	assertTargetedEveryShardOnce(t, dials, s.shards)
-}
-
-// TestIntegrationTabletKeyspace writes to a keyspace that uses tablets, whose
-// partitions a node assigns to shards per tablet rather than by its sharding
-// algorithm, so routing by token does not reach their shard. The writes must
-// succeed; the cross-shard operations they cause are logged.
-func TestIntegrationTabletKeyspace(t *testing.T) {
-	requireSingleNode(t)
-	const keyspace = integrationKeyspace + "_tablets"
-	// ScyllaDB refuses to start with fewer shards while a tablets keyspace
-	// exists, which TestIntegrationReshard does.
-	t.Cleanup(func() {
-		execSchema(t, `DROP KEYSPACE IF EXISTS `+keyspace)
-	})
-	execSchema(t,
-		`CREATE KEYSPACE IF NOT EXISTS `+keyspace+` WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'enabled': true}`,
-		`CREATE TABLE IF NOT EXISTS `+keyspace+`.kv (k int PRIMARY KEY, v int)`,
-	)
-	session := newIntegrationSession(t, true)
-
-	var before float64
-	if *flagMetrics != "" {
-		before = crossShardOps(t)
-	}
-	for k := 0; k < measuredWrites; k++ {
-		err := session.Query(`INSERT INTO `+keyspace+`.kv (k, v) VALUES (?, ?)`, k, k).Exec()
-		require.NoError(t, err)
-	}
-	if *flagMetrics == "" {
-		return
-	}
-	after := crossShardOps(t)
-	t.Logf("cross-shard operations for %d writes to a tablets keyspace: %v", measuredWrites, after-before)
 }

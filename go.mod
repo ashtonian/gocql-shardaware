@@ -13,7 +13,8 @@ require (
 )
 
 // The driver's connection selection API is proposed upstream and not released
-// yet. Until it is, build against the fork that has it, at its tag
-// conn-selection-interface-2026-12-23. Go ignores the replace directives of
-// dependencies, so a module that imports this one needs the same directive.
-replace github.com/apache/cassandra-gocql-driver/v2 => github.com/ashtonian/cassandra-gocql-driver/v2 v2.0.0-20261223220528-d4c7e94d7fe3
+// yet, and the interfaces for tablets are not proposed yet. Until a release has
+// both, build against the fork that does, at its tag tablet-hooks-2026-12-23. Go
+// ignores the replace directives of dependencies, so a module that imports this
+// one needs the same directive.
+replace github.com/apache/cassandra-gocql-driver/v2 => github.com/ashtonian/cassandra-gocql-driver/v2 v2.0.0-20261224031154-1fbd2ef1555c
