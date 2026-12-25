@@ -176,10 +176,10 @@ cluster node then exits with `critical_disk_utilization_exception` in
 `docker logs`. If that happens, check `docker system df` and remove the
 unattached volumes that other runs left behind.
 
-The `network` run is the meaningful one for shard targeting. Docker Desktop's
-port forwarding rewrites source ports, so from the host every targeted
-connection lands on a random shard. The `nat` run checks that the driver
-detects this and keeps working.
+The `network` run is the meaningful one for shard targeting. On a Mac, Docker's
+port forwarding (OrbStack's and Docker Desktop's alike) rewrites source ports,
+so through a published port every targeted connection lands on a random shard.
+The `nat` run checks that the driver detects this and keeps working.
 
 | Test | Checks |
 |---|---|

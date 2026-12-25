@@ -48,7 +48,7 @@ var (
 	flagHosts     = flag.String("scylla.hosts", "127.0.0.1", "comma separated ScyllaDB contact points, one for every node")
 	flagShards    = flag.Int("scylla.shards", 4, "shards of every ScyllaDB node (its --smp)")
 	flagMetrics   = flag.String("scylla.metrics", "", "ScyllaDB Prometheus endpoint, e.g. http://127.0.0.1:9180/metrics; metric tests are skipped when empty")
-	flagNAT       = flag.Bool("scylla.nat", false, "the driver reaches ScyllaDB through NAT that rewrites source ports, as through Docker Desktop port forwarding")
+	flagNAT       = flag.Bool("scylla.nat", false, "the driver reaches ScyllaDB through NAT that rewrites source ports, as Docker's port forwarding on a Mac does")
 	flagContainer = flag.String("scylla.container", "", "Docker container of the single ScyllaDB node, which the restart tests restart through docker exec; they are skipped when empty")
 	flagReshard   = flag.Int("scylla.reshard", 2, "shards TestIntegrationReshard restarts the node with")
 	flagNATPorts  = flag.String("scylla.nat-ports", "19042=29042,19142=29142", "with -scylla.nat, node ports that NAT publishes at other ports, as port=published pairs")
