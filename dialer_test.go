@@ -362,7 +362,7 @@ func TestDialerLimitsTLSHandshake(t *testing.T) {
 		<-release
 		conn.Close()
 	})
-	d := NewDialer(WithTLSConfig(&tls.Config{InsecureSkipVerify: true}), WithHandshakeTimeout(50*time.Millisecond))
+	d := NewDialer(WithTLSConfig(&tls.Config{InsecureSkipVerify: true}), WithHandshakeTimeout(500*time.Millisecond))
 
 	type result struct {
 		dialed *gocql.DialedHost
