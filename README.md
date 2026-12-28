@@ -63,17 +63,18 @@ go get github.com/ashtonian/gocql-shardaware@main
 The driver APIs this module uses are not in a driver release yet. They are in
 the branch `cassgo-tablet-hooks` of
 [`github.com/ashtonian/cassandra-gocql-driver`](https://github.com/ashtonian/cassandra-gocql-driver),
-which is the branch of the pull request above plus the interfaces for tablets
-and two fixes for batches. Go ignores the `replace` directives of dependencies,
+which is the branch of the pull request above plus the interfaces for tablets,
+two fixes for batches, and a fix for the host policies on 32-bit platforms, where
+they panic after 2^31 picks. Go ignores the `replace` directives of dependencies,
 so add the one from this module's `go.mod` to the `go.mod` of your own module:
 
 ```
-replace github.com/apache/cassandra-gocql-driver/v2 => github.com/ashtonian/cassandra-gocql-driver/v2 v2.0.0-20261224031154-1fbd2ef1555c
+replace github.com/apache/cassandra-gocql-driver/v2 => github.com/ashtonian/cassandra-gocql-driver/v2 v2.0.0-20261228163030-1e7b5c5d2052
 ```
 
 Without it the build fails with errors such as
 `undefined: gocql.TargetedHostDialer`. The version is the fork's commit
-`1fbd2ef1555c`, which its tag `tablet-hooks-2026-12-23` keeps available when the
+`1e7b5c5d2052`, which its tag `tablet-hooks-2026-12-28` keeps available when the
 branch is rebased. Every package of your program then builds against the fork, so
 the fork's fixes apply to all of your sessions. Remove the directive once a
 driver release has the interfaces and this module requires that release.
@@ -165,7 +166,7 @@ assigns each new connection to its least connected shard.
 
 | Dependency | Version | Purpose |
 |---|---|---|
-| `github.com/apache/cassandra-gocql-driver/v2` | v2.2.0 plus the interfaces: `github.com/ashtonian/cassandra-gocql-driver/v2` at tag `tablet-hooks-2026-12-23`, through the `replace` directive in `go.mod` (see Installing) | Driver, `ConnSelectionPolicy`, `TargetedHostDialer`, `HostInfo.ConnectAddressForPort`, `ReplicaLocator`, `StartupOptions` and `ResponsePayloadListener` APIs |
+| `github.com/apache/cassandra-gocql-driver/v2` | v2.2.0 plus the interfaces: `github.com/ashtonian/cassandra-gocql-driver/v2` at tag `tablet-hooks-2026-12-28`, through the `replace` directive in `go.mod` (see Installing) | Driver, `ConnSelectionPolicy`, `TargetedHostDialer`, `HostInfo.ConnectAddressForPort`, `ReplicaLocator`, `StartupOptions` and `ResponsePayloadListener` APIs |
 | `github.com/stretchr/testify` | v1.12.1 | Tests |
 | ScyllaDB | 2026.3.5 and 2026.4.2 tested | Server. Any version that reports the sharding SUPPORTED options and the shard-aware port. |
 | Docker | — | Integration tests only. The network run uses the `docker:29.10.2-cli` image. |

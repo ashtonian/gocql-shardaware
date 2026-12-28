@@ -232,8 +232,8 @@ func waitForRoutedTablets(t *testing.T, session *gocql.Session, router *tabletRo
 		passes = append(passes, m)
 		outdated := 0
 		for _, token := range tokens {
-			known := router.LocateReplicas(tabletKeyspace, "kv", token)
-			if known != nil && len(known) != want.replicas {
+			known := router.LocateReplicas(gocql.ReplicaRequest{Keyspace: tabletKeyspace, Table: "kv", Token: token})
+			if known.Hosts != nil && len(known.Hosts) != want.replicas {
 				outdated++
 			}
 		}
@@ -355,8 +355,8 @@ func TestIntegrationTabletChanges(t *testing.T) {
 		callAPI(t, removed.ConnectAddress().String(), "decommission", nil)
 		namesRemoved := func() bool {
 			for _, token := range tokens {
-				known := router.LocateReplicas(tabletKeyspace, "kv", token)
-				if slices.Contains(known, removedID) {
+				known := router.LocateReplicas(gocql.ReplicaRequest{Keyspace: tabletKeyspace, Table: "kv", Token: token})
+				if slices.Contains(known.Hosts, removedID) {
 					return true
 				}
 			}

@@ -99,7 +99,9 @@ func TestConfigure(t *testing.T) {
 
 type otherReplicaLocator struct{}
 
-func (otherReplicaLocator) LocateReplicas(string, string, int64) []gocql.UUID { return nil }
+func (otherReplicaLocator) LocateReplicas(gocql.ReplicaRequest) gocql.Replicas {
+	return gocql.Replicas{}
+}
 
 // events records the events that reach the listeners of an application.
 type events struct {

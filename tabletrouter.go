@@ -66,13 +66,13 @@ func (r *tabletRouter) OnResponsePayload(event gocql.ResponsePayloadEvent) {
 }
 
 // LocateReplicas implements gocql.ReplicaLocator.
-func (r *tabletRouter) LocateReplicas(keyspace, table string, token int64) []gocql.UUID {
-	name := tableName{keyspace: keyspace, table: table}
-	t, ok := r.cache.find(name, token)
+func (r *tabletRouter) LocateReplicas(req gocql.ReplicaRequest) gocql.Replicas {
+	name := tableName{keyspace: req.Keyspace, table: req.Table}
+	t, ok := r.cache.find(name, req.Token)
 	if !ok {
-		return nil
+		return gocql.Replicas{}
 	}
-	return t.hosts
+	return gocql.Replicas{Hosts: t.hosts}
 }
 
 // The driver learns a tablet again only when a request reaches a node or shard

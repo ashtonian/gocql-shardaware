@@ -389,9 +389,10 @@ func TestTabletRouterLearnsFromResponses(t *testing.T) {
 	assert.Zero(t, router.cache.len())
 
 	router.OnResponsePayload(responseWith(tabletsPayload, data))
-	assert.Equal(t, learned.hosts, router.LocateReplicas("ks", "tbl", 10))
-	assert.Nil(t, router.LocateReplicas("ks", "tbl", 11))
-	assert.Nil(t, router.LocateReplicas("ks", "other", 10))
+	known := router.LocateReplicas(gocql.ReplicaRequest{Keyspace: "ks", Table: "tbl", Token: 10})
+	assert.Equal(t, gocql.Replicas{Hosts: learned.hosts}, known)
+	assert.Zero(t, router.LocateReplicas(gocql.ReplicaRequest{Keyspace: "ks", Table: "tbl", Token: 11}))
+	assert.Zero(t, router.LocateReplicas(gocql.ReplicaRequest{Keyspace: "ks", Table: "other", Token: 10}))
 }
 
 // warnings counts the warnings it is given.
